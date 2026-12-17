@@ -17,6 +17,7 @@ import type { DebugService } from '../../services/debug.js';
 import type { DebugCaptureInfo } from '@star-cliproxy/shared';
 
 interface MessagesDeps {
+  librechatTextPrompt?: string;
   router: ModelRouter;
   queue: QueueManager;
   rateLimiter: RateLimiter;
@@ -172,12 +173,13 @@ export function registerMessagesRoute(
       const internalMessages: Array<{ role: 'system' | 'user' | 'assistant' | 'developer'; content: string }> = [];
 
       // system 필드 → messages 배열 맨 앞에 삽입
-      if (body.system) {
-        const systemContent = sanitizeString(normalizeSystem(body.system));
-        if (systemContent) {
-          internalMessages.push({ role: 'system', content: systemContent });
-        }
-      }
+      // This header selects text formatting only. It grants no file or tool access.
+      const librechatText = request.headers['x-librechat-mode'] === 'text';
+      const systemContent = [
+        body.system ? sanitizeString(normalizeSystem(body.system)) : '',
+        librechatText ? deps.librechatTextPrompt : '',
+      ].filter(Boolean).join('\n\n');
+      if (systemContent) internalMessages.push({ role: 'system', content: systemContent });
 
       // messages 변환 + 검증
       let totalPromptLength = 0;
@@ -190,6 +192,11 @@ export function registerMessagesRoute(
         }
 
         // content 정규화
+        if (librechatText && typeof msg.content !== 'string' &&
+            (!Array.isArray(msg.content) || msg.content.some(b => b?.type !== 'text' || typeof b.text !== 'string'))) {
+          return reply.status(400).send(makeAnthropicError('invalid_request_error',
+            'Send attachments through the LibreChat Docker workspace.'));
+        }
         let content = normalizeContent(msg.content);
         content = sanitizeString(content);
 

@@ -393,6 +393,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     debug,
   });
   registerMessagesRoute(app, {
+    librechatTextPrompt: config.librechatTextPrompt,
     router,
     queue: queueManager,
     rateLimiter,

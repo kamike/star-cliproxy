@@ -153,6 +153,7 @@ const pluginSchema = z.object({
 
 export const rawConfigSchema = z.object({
   routing_mode: z.enum(['mapped', 'claude-cli']).optional(),
+  librechat_text_prompt: opt(z.string().max(4096).regex(/^[^\x00]*$/)),
   server: opt(serverSchema),
   dashboard: opt(dashboardSchema),
   database: opt(databaseSchema),

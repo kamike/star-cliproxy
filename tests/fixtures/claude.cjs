@@ -20,6 +20,11 @@ const fail = code => {
   emit({ ...done, is_error: true, error: code, result: 'PRIVATE_ERROR' });
 };
 switch (scenario) {
+  case 'check-librechat': {
+    const system = args[args.indexOf('--system-prompt') + 1];
+    emit({ ...done, result: system === 'existing\n\nfixture-text-policy' ? 'combined' : 'ordinary' });
+    break;
+  }
   case 'hang': setTimeout(() => {}, 60000); break;
   case 'empty': emit(done); break;
   case 'nothing': break;

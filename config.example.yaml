@@ -1,4 +1,9 @@
 # routing_mode: mapped  # For isolated claude-cli mode see docs/claude-cli-passthrough.zh-CN.md
+# LibreChat sends originals to its isolated Docker workspace. Only text uses /v1/messages.
+# Set to "" to disable the additional prompt.
+librechat_text_prompt: >-
+  本轮仅收到聊天文本。若用户要求分析尚未提供的原文件，请提示通过 LibreChat 附件上传。不得猜测文件内容或尝试访问本机路径。
+
 server:
   port: 8300
   host: "127.0.0.1"

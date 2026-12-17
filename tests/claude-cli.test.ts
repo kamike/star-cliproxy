@@ -16,6 +16,7 @@ const future = 'claude-sonnet-91-2-20990101';
 const headers = { 'x-api-key': 'sk-proxy-fixture' };
 const argv = () => readFileSync(join(dir, 'argv.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
 const yaml = `
+librechat_text_prompt: fixture-text-policy
 auth:
   admin_token: fixture-only
   initial_keys: [{key: sk-proxy-fixture}]
@@ -98,6 +99,19 @@ describe('Claude CLI routing', () => {
       }
     }
     expect(argv()).toHaveLength(12);
+  });
+
+  it('applies the LibreChat prompt only to tagged text and never silently drops a file', async () => {
+    const send = (tagged: boolean, content: unknown) => app.inject({
+      method: 'POST', url: '/v1/messages',
+      headers: tagged ? { ...headers, 'x-librechat-mode': 'text' } : headers,
+      payload: { model: id, system: 'existing', messages: [{ role: 'user', content }], max_tokens: 50 },
+    });
+    expect((await send(true, 'check-librechat')).json().content[0].text).toBe('combined');
+    expect((await send(false, 'check-librechat')).json().content[0].text).toBe('ordinary');
+    const rejected = await send(true, [{ type: 'document' }, { type: 'text', text: 'read' }]);
+    expect(rejected.statusCode).toBe(400);
+    expect(rejected.json().error.message).toContain('Docker workspace');
   });
 
   it('never spawns for forbidden names, NUL, flags or denied keys', async () => {

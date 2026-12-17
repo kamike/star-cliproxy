@@ -183,6 +183,7 @@ export interface PluginEntry {
 
 export interface AppConfig {
   routingMode?: 'mapped' | 'claude-cli';
+  librechatTextPrompt?: string;
   server: ServerConfig;
   dashboard: DashboardConfig;
   database: DatabaseConfig;
