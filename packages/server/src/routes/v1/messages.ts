@@ -1,3 +1,4 @@
+import { ClaudeFailure } from '../../providers/claude-cli.js';
 import type { FastifyInstance } from 'fastify';
 import type { ValidationConfig, ReasoningEffort } from '@star-cliproxy/shared';
 import { isReasoningEffort } from '@star-cliproxy/shared';
@@ -116,7 +117,8 @@ function normalizeSystem(system: string | Array<{ type: string; text: string }>)
 function writeSSE(raw: NodeJS.WritableStream, event: string, data: unknown): boolean {
   try {
     if ((raw as unknown as Record<string, unknown>).destroyed || (raw as unknown as Record<string, unknown>).writableEnded) return false;
-    return raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    return true; // write(false) signals backpressure.
   } catch {
     return false;
   }
@@ -206,7 +208,7 @@ export function registerMessagesRoute(
       }
 
       // model명 sanitize
-      body.model = sanitizeString(body.model);
+      if (!deps.router.claudeOnly) body.model = sanitizeString(body.model);
 
       // 미지원 파라미터 감지
       const unsupportedParams: string[] = [];
@@ -223,7 +225,7 @@ export function registerMessagesRoute(
 
       const routes = await deps.router.resolve(body.model);
       if (routes.length === 0) {
-        return reply.status(400).send(makeAnthropicError('invalid_request_error', `Model "${body.model}" not found. Check model mappings.`));
+        return reply.status(400).send(makeAnthropicError('invalid_request_error', deps.router.claudeOnly ? 'Expected a complete Claude model ID.' : `Model "${body.model}" not found. Check model mappings.`));
       }
 
       // 요청 body의 reasoning_effort가 있으면 화이트리스트 검증 후 model_mapping 값보다 우선 적용
@@ -246,7 +248,7 @@ export function registerMessagesRoute(
       const clientKey = extractClientKey(request, apiKeyId);
 
       // === 캐시 조회 (non-streaming만) ===
-      const requestHash = !body.stream
+      const requestHash = !deps.router.claudeOnly && !body.stream
         ? deps.cache.generateHash(body.model, internalMessages)
         : undefined;
 
@@ -324,7 +326,7 @@ export function registerMessagesRoute(
         });
 
         // 디버그 캡처
-        const debugEnabled = deps.debug.isEnabled(body.model);
+        const debugEnabled = route.provider !== 'claude' && deps.debug.isEnabled(body.model);
         let debugCapture: DebugCaptureInfo | undefined;
         let debugLogId: string | undefined;
         const onDebug = debugEnabled
@@ -343,59 +345,54 @@ export function registerMessagesRoute(
           });
         }
 
+        const abortController = new AbortController();
+        const onClientClose = () => { if (!reply.raw.writableEnded) abortController.abort(); };
+        reply.raw.once('close', onClientClose);
+        if (reply.raw.destroyed) abortController.abort();
         try {
           if (body.stream) {
-            // 클라이언트 연결 끊김 감지용 AbortController
-            const abortController = new AbortController();
-            request.raw.on('close', () => abortController.abort());
-
             await deps.queue.enqueue(route.provider, async () => {
               // 큐 대기 중 클라이언트가 이미 연결을 끊었으면 조기 종료
-              if (abortController.signal.aborted) return;
+              if (abortController.signal.aborted) throw new ClaudeFailure('cancelled');
 
-              // Anthropic SSE 스트리밍 응답
-              // reply.raw 직접 쓰기 시 Fastify CORS 미들웨어가 우회되므로 수동 추가
-              const origin = request.headers.origin;
-              reply.raw.writeHead(200, {
-                'Content-Type': 'text/event-stream',
-                'Cache-Control': 'no-cache',
-                'Connection': 'keep-alive',
-                'X-Request-ID': requestId,
-                ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
-                ...(routes.indexOf(route) > 0 ? { 'X-Fallback-Provider': route.provider } : {}),
-                ...(unsupportedParams.length > 0 ? { 'X-Unsupported-Params': unsupportedParams.join(',') } : {}),
-              });
+              const startStream = () => {
+                // Anthropic SSE 스트리밍 응답
+                // reply.raw 직접 쓰기 시 Fastify CORS 미들웨어가 우회되므로 수동 추가
+                const origin = request.headers.origin;
+                reply.raw.writeHead(200, {
+                  'Content-Type': 'text/event-stream',
+                  'Cache-Control': 'no-cache',
+                  'Connection': 'keep-alive',
+                  'X-Request-ID': requestId,
+                  ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
+                  ...(routes.indexOf(route) > 0 ? { 'X-Fallback-Provider': route.provider } : {}),
+                  ...(unsupportedParams.length > 0 ? { 'X-Unsupported-Params': unsupportedParams.join(',') } : {}),
+                });
 
-              // message_start 이벤트 (연결 끊김이면 조기 종료)
-              if (!writeSSE(reply.raw, 'message_start', {
-                type: 'message_start',
-                message: {
-                  id: messageId,
-                  type: 'message',
-                  role: 'assistant',
-                  content: [],
-                  model: body.model,
-                  stop_reason: null,
-                  stop_sequence: null,
-                  usage: { input_tokens: 0, output_tokens: 1 },
-                },
-              })) return;
+                // message_start 이벤트 (연결 끊김이면 조기 종료)
+                if (!writeSSE(reply.raw, 'message_start', {
+                  type: 'message_start',
+                  message: {
+                    id: messageId,
+                    type: 'message',
+                    role: 'assistant',
+                    content: [],
+                    model: body.model,
+                    stop_reason: null,
+                    stop_sequence: null,
+                    usage: { input_tokens: 0, output_tokens: 0 },
+                  },
+                })) return;
 
-              // content_block_start 이벤트
-              if (!writeSSE(reply.raw, 'content_block_start', {
-                type: 'content_block_start',
-                index: 0,
-                content_block: { type: 'text', text: '' },
-              })) return;
-
-              // ping 이벤트
-              writeSSE(reply.raw, 'ping', { type: 'ping' });
+              };
 
               let totalContent = '';
+              let size = 0;
               let ttfbMs: number | undefined;
               let streamUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
               let blockIndex = 0;
-              let currentBlockType: 'text' | 'thinking' | 'tool_use' | null = 'text'; // 초기 text 블록 시작됨
+              let currentBlockType: 'text' | 'thinking' | 'tool_use' | null = null;
+              let stopReason = 'end_turn';
 
               const streamIterator = provider.executeStream({
                 messages: internalMessages,
@@ -410,116 +407,105 @@ export function registerMessagesRoute(
                 providerOverrides: route.providerOverrides,
               });
 
-              try {
-                for await (const event of streamIterator) {
-                  if (!ttfbMs) {
-                    ttfbMs = Date.now() - startTime;
-                  }
+              for await (const event of streamIterator) {
+                if (abortController.signal.aborted) throw new ClaudeFailure('cancelled');
+                if (route.provider === 'claude' && (event.type === 'error' || (event.type === 'done' && event.finishReason === 'error'))) {
+                  throw new ClaudeFailure('cli_error');
+                }
+                if (deps.router.claudeOnly) {
+                  size += event.type === 'text_delta' ? event.text.length : event.type === 'tool_use' ? event.input.length : 0;
+                  if (size > v.maxResponseLength) throw new ClaudeFailure('response_limit');
+                }
+                if (event.type !== 'usage' && !reply.raw.headersSent) startStream();
+                if (!ttfbMs) {
+                  ttfbMs = Date.now() - startTime;
+                }
 
-                  if (event.type === 'text_delta') {
-                    // 현재 블록이 text가 아니면 새 text 블록 시작
-                    if (currentBlockType !== 'text') {
-                      if (currentBlockType !== null) {
-                        writeSSE(reply.raw, 'content_block_stop', { type: 'content_block_stop', index: blockIndex });
-                        blockIndex++;
-                      }
-                      writeSSE(reply.raw, 'content_block_start', {
-                        type: 'content_block_start', index: blockIndex,
-                        content_block: { type: 'text', text: '' },
-                      });
-                      currentBlockType = 'text';
-                    }
-                    if (!writeSSE(reply.raw, 'content_block_delta', {
-                      type: 'content_block_delta',
-                      index: blockIndex,
-                      delta: { type: 'text_delta', text: event.text },
-                    })) break;
-                    totalContent += event.text;
-                  }
-
-                  if (event.type === 'thinking') {
-                    if (currentBlockType !== 'thinking') {
-                      if (currentBlockType !== null) {
-                        writeSSE(reply.raw, 'content_block_stop', { type: 'content_block_stop', index: blockIndex });
-                        blockIndex++;
-                      }
-                      writeSSE(reply.raw, 'content_block_start', {
-                        type: 'content_block_start', index: blockIndex,
-                        content_block: { type: 'thinking', thinking: '' },
-                      });
-                      currentBlockType = 'thinking';
-                    }
-                    writeSSE(reply.raw, 'content_block_delta', {
-                      type: 'content_block_delta',
-                      index: blockIndex,
-                      delta: { type: 'thinking_delta', thinking: event.text },
-                    });
-                  }
-
-                  if (event.type === 'tool_use') {
-                    // 각 tool_use는 별도 블록
+                if (event.type === 'text_delta') {
+                  // 현재 블록이 text가 아니면 새 text 블록 시작
+                  if (currentBlockType !== 'text') {
                     if (currentBlockType !== null) {
                       writeSSE(reply.raw, 'content_block_stop', { type: 'content_block_stop', index: blockIndex });
                       blockIndex++;
                     }
                     writeSSE(reply.raw, 'content_block_start', {
                       type: 'content_block_start', index: blockIndex,
-                      content_block: { type: 'tool_use', id: event.toolCallId, name: event.toolName, input: {} },
+                      content_block: { type: 'text', text: '' },
                     });
-                    writeSSE(reply.raw, 'content_block_delta', {
-                      type: 'content_block_delta',
-                      index: blockIndex,
-                      delta: { type: 'input_json_delta', partial_json: event.input },
-                    });
-                    currentBlockType = 'tool_use';
+                    currentBlockType = 'text';
                   }
-
-                  if (event.type === 'usage') {
-                    streamUsage = event.usage;
-                  }
-
-                  // 응답 크기 제한
-                  if (totalContent.length > v.maxResponseLength) {
-                    break;
-                  }
-
-                  if (event.type === 'done') break;
+                  if (!writeSSE(reply.raw, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index: blockIndex,
+                    delta: { type: 'text_delta', text: event.text },
+                  })) break;
+                  totalContent += event.text;
                 }
-              } catch (streamErr) {
-                // 헤더 전송 후 에러: 스트림 에러 이벤트 전송 후 종료
-                const errMsg = streamErr instanceof Error ? streamErr.message : 'Stream interrupted';
-                writeSSE(reply.raw, 'error', makeAnthropicError('api_error', errMsg));
-                reply.raw.end();  // end()는 이미 destroyed 체크를 내부적으로 처리
 
-                logRequest({
-                  requestId,
-                  apiKeyId,
-                  modelAlias: body.model,
-                  provider: route.provider,
-                  actualModel: route.actualModel,
-                  reasoningEffort: bodyReasoningEffort ?? route.reasoningEffort,
-                  status: 'error',
-                  statusCode: 200,
-                  latencyMs: Date.now() - startTime,
-                  isStream: true,
-                  errorMessage: errMsg,
-                });
+                if (event.type === 'thinking') {
+                  if (currentBlockType !== 'thinking') {
+                    if (currentBlockType !== null) {
+                      writeSSE(reply.raw, 'content_block_stop', { type: 'content_block_stop', index: blockIndex });
+                      blockIndex++;
+                    }
+                    writeSSE(reply.raw, 'content_block_start', {
+                      type: 'content_block_start', index: blockIndex,
+                      content_block: { type: 'thinking', thinking: '' },
+                    });
+                    currentBlockType = 'thinking';
+                  }
+                  writeSSE(reply.raw, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index: blockIndex,
+                    delta: { type: 'thinking_delta', thinking: event.text },
+                  });
+                }
 
-                deps.activeRequests.finish(requestId);
-                deps.healthChecker.onRequestFailure(route.provider);
-                return;
+                if (event.type === 'tool_use') {
+                  // 각 tool_use는 별도 블록
+                  if (currentBlockType !== null) {
+                    writeSSE(reply.raw, 'content_block_stop', { type: 'content_block_stop', index: blockIndex });
+                    blockIndex++;
+                  }
+                  writeSSE(reply.raw, 'content_block_start', {
+                    type: 'content_block_start', index: blockIndex,
+                    content_block: { type: 'tool_use', id: event.toolCallId, name: event.toolName, input: {} },
+                  });
+                  writeSSE(reply.raw, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index: blockIndex,
+                    delta: { type: 'input_json_delta', partial_json: event.input },
+                  });
+                  currentBlockType = 'tool_use';
+                }
+
+                if (event.type === 'usage') {
+                  streamUsage = event.usage;
+                }
+
+                // 응답 크기 제한
+                if (totalContent.length > v.maxResponseLength) {
+                  break;
+                }
+
+                if (event.type === 'done') {
+                  stopReason = event.stopReason ?? (event.finishReason === 'tool_use' ? 'tool_use'
+                    : event.finishReason === 'length' ? 'max_tokens' : 'end_turn');
+                  break;
+                }
               }
-
+              if (abortController.signal.aborted) throw new ClaudeFailure('cancelled');
+              if (!reply.raw.headersSent) throw new ClaudeFailure('empty_response');
               // content_block_stop 이벤트
-              writeSSE(reply.raw, 'content_block_stop', {
+              if (currentBlockType !== null) writeSSE(reply.raw, 'content_block_stop', {
                 type: 'content_block_stop',
-                index: 0,
+                index: blockIndex,
               });
 
               // message_delta 이벤트 (연결 끊김이면 이후 쓰기 시도하지 않음)
               if (!writeSSE(reply.raw, 'message_delta', {
                 type: 'message_delta',
-                delta: { stop_reason: 'end_turn', stop_sequence: null },
+                delta: { stop_reason: stopReason, stop_sequence: null },
                 usage: { output_tokens: streamUsage?.completionTokens ?? Math.ceil(totalContent.length / 4) },
               })) {
                 reply.raw.end();
@@ -560,7 +546,6 @@ export function registerMessagesRoute(
                 });
               }
 
-              deps.activeRequests.finish(requestId);
             }); // queue.enqueue 끝
 
             return;
@@ -573,6 +558,7 @@ export function registerMessagesRoute(
               messages: internalMessages,
               model: route.actualModel,
               stream: false,
+              signal: abortController.signal,
               maxTokens: body.max_tokens,
               temperature: body.temperature,
               onDebug,
@@ -583,6 +569,12 @@ export function registerMessagesRoute(
           );
 
           // 응답 크기 제한
+          if (abortController.signal.aborted) throw new ClaudeFailure('cancelled');
+          if (route.provider === 'claude' && result.finishReason === 'error') throw new ClaudeFailure('cli_error');
+          const toolSize = result.toolCalls?.reduce((n, t) => n + t.function.arguments.length, 0) ?? 0;
+          if (deps.router.claudeOnly && result.content.length + toolSize > v.maxResponseLength) {
+            throw new ClaudeFailure('response_limit');
+          }
           let content = result.content;
           if (content.length > v.maxResponseLength) {
             content = content.substring(0, v.maxResponseLength);
@@ -593,9 +585,14 @@ export function registerMessagesRoute(
             id: messageId,
             type: 'message' as const,
             role: 'assistant' as const,
-            content: [{ type: 'text', text: content }],
+            content: [
+              ...(content ? [{ type: 'text', text: content }] : []),
+              ...(result.toolCalls ?? []).map(call => ({
+                type: 'tool_use', id: call.id, name: call.function.name, input: JSON.parse(call.function.arguments),
+              })),
+            ],
             model: body.model,
-            stop_reason: toAnthropicStopReason(result.finishReason === 'error' ? 'stop' : result.finishReason),
+            stop_reason: result.stopReason ?? toAnthropicStopReason(result.finishReason),
             stop_sequence: null,
             usage: {
               input_tokens: result.usage.promptTokens,
@@ -659,11 +656,13 @@ export function registerMessagesRoute(
             });
           }
 
-          deps.activeRequests.finish(requestId);
           return reply.status(200).send(response);
         } catch (err) {
-          lastError = err instanceof Error ? err : new Error(String(err));
-          const isTimeout = lastError.message.includes('timed out');
+          const failure = err instanceof ClaudeFailure ? err
+            : deps.router.claudeOnly ? new ClaudeFailure('cli_error') : undefined;
+          lastError = failure ?? (err instanceof Error ? err : new Error(String(err)));
+          const isTimeout = failure?.category === 'timeout' || lastError.message.includes('timed out');
+          const cancelled = abortController.signal.aborted || failure?.category === 'cancelled';
 
           const errLatency = Date.now() - startTime;
           logRequest({
@@ -673,8 +672,8 @@ export function registerMessagesRoute(
             provider: route.provider,
             actualModel: route.actualModel,
             reasoningEffort: bodyReasoningEffort ?? route.reasoningEffort,
-            status: isTimeout ? 'timeout' : 'error',
-            statusCode: isTimeout ? 504 : 502,
+            status: cancelled ? 'cancelled' : isTimeout ? 'timeout' : 'error',
+            statusCode: cancelled ? 499 : failure?.status ?? (isTimeout ? 504 : 502),
             latencyMs: errLatency,
             isStream: body.stream ?? false,
             errorMessage: lastError.message,
@@ -694,9 +693,22 @@ export function registerMessagesRoute(
             });
           }
 
-          deps.activeRequests.finish(requestId);
+          if (cancelled) return;
+          const error = makeAnthropicError(failure?.type ?? 'api_error', failure?.message ?? 'Stream interrupted');
+          if (reply.raw.headersSent) {
+            writeSSE(reply.raw, 'error', error);
+            reply.raw.end();
+            return;
+          }
+          if (failure && (deps.router.claudeOnly || route === routes.at(-1))) {
+            reply.header('X-Request-ID', requestId);
+            return reply.status(failure.status).send(error);
+          }
           deps.healthChecker.onRequestFailure(route.provider);
           continue;
+        } finally {
+          reply.raw.removeListener('close', onClientClose);
+          deps.activeRequests.finish(requestId);
         }
       }
 

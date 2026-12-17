@@ -206,6 +206,7 @@ export interface TokenUsage {
 }
 
 export interface ExecuteResult {
+  stopReason?: string;
   content: string;
   /** 추론 모델의 thinking/CoT 본문. content와 분리되어 보존됨 (있을 때만). */
   reasoning?: string;
@@ -249,6 +250,7 @@ export interface ProviderErrorEvent {
 }
 
 export interface ProviderDoneEvent {
+  stopReason?: string;
   type: 'done';
   finishReason?: 'stop' | 'length' | 'tool_use' | 'error';
 }

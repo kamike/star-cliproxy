@@ -182,6 +182,7 @@ export interface PluginEntry {
 }
 
 export interface AppConfig {
+  routingMode?: 'mapped' | 'claude-cli';
   server: ServerConfig;
   dashboard: DashboardConfig;
   database: DatabaseConfig;

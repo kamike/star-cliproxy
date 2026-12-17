@@ -152,6 +152,7 @@ const pluginSchema = z.object({
 });
 
 export const rawConfigSchema = z.object({
+  routing_mode: z.enum(['mapped', 'claude-cli']).optional(),
   server: opt(serverSchema),
   dashboard: opt(dashboardSchema),
   database: opt(databaseSchema),

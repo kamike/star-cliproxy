@@ -1,6 +1,7 @@
+import { collectClaude, runClaude } from './claude-cli.js';
 import type { ChatResponseFormat, ClaudeChannelOptions, ExecuteOptions, ExecuteResult, ProviderEvent, ProviderConfigYaml, HealthStatus } from '@star-cliproxy/shared';
 import { BaseProvider } from './base-provider.js';
-import { requireStructuredOutput, schemaArgument, shouldBufferStream, wantsSchemaEnforcement } from './structured-output.js';
+import { schemaArgument, shouldBufferStream } from './structured-output.js';
 import { convertMessages } from '../utils/message-converter.js';
 import { executeSdk, executeStreamSdk, type SdkExecutorConfig, type SdkMeta } from './claude-sdk-executor.js';
 import { ClaudeSdkSessionManager } from './claude-sdk-session-manager.js';
@@ -174,47 +175,10 @@ export class ClaudeProvider extends BaseProvider {
     return this.config.mode !== 'sdk' && this.config.mode !== 'channel-worker';
   }
 
-  // Claude json 출력에서 결과 추출
-  protected override parseNonStreamOutput(stdout: string, options?: ExecuteOptions): ExecuteResult {
-    const trimmed = stdout.trim();
-    if (!trimmed) {
-      return { content: '', usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, finishReason: 'error' };
-    }
-
-    // JSON 파싱만 try로 감싼다 — 아래 structured output 검증 실패는 텍스트 폴백이 아니라
-    // 그대로 던져야 한다(스키마를 만족하지 않는 문자열을 구조화 응답으로 넘기지 않기 위해).
-    let data: Record<string, unknown> & { usage?: Record<string, number> };
-    try {
-      data = JSON.parse(trimmed);
-    } catch {
-      // JSON 파싱 실패 시 텍스트로 처리
-      return {
-        content: trimmed,
-        usage: { promptTokens: 0, completionTokens: Math.ceil(trimmed.length / 4), totalTokens: Math.ceil(trimmed.length / 4) },
-        finishReason: 'stop',
-      };
-    }
-
-    // 스키마를 요청했으면 result 텍스트가 아니라 structured_output을 정본으로 쓴다.
-    // (claude는 내부 StructuredOutput tool round-trip으로 값을 만들며, result가 항상
-    //  스키마를 만족한다는 보장은 CLI 버전에 의존한다.)
-    const content = wantsSchemaEnforcement(options?.chatResponseFormat)
-      ? requireStructuredOutput(data.structured_output, 'claude', 'structured_output')
-      : (data.result as string | undefined) ?? '';
-    const inputTokens = data.usage?.input_tokens ?? 0;
-    const outputTokens = data.usage?.output_tokens ?? 0;
-    const cacheRead = data.usage?.cache_read_input_tokens ?? 0;
-    const cacheCreate = data.usage?.cache_creation_input_tokens ?? 0;
-
-    return {
-      content,
-      usage: {
-        promptTokens: inputTokens + cacheRead + cacheCreate,
-        completionTokens: outputTokens,
-        totalTokens: inputTokens + outputTokens + cacheRead + cacheCreate,
-      },
-      finishReason: data.stop_reason === 'max_tokens' ? 'length' : 'stop',
-    };
+  private cli(options: ExecuteOptions) {
+    const args = this.buildArgs(options);
+    return runClaude(() => this.spawnProcess(args, false), this.getStdinData(options),
+      options, this.getEffectiveConfig(options).timeout_ms);
   }
 
   // --- mode 기반 분기 ---
@@ -244,7 +208,7 @@ export class ClaudeProvider extends BaseProvider {
     if (effective.mode === 'channel-worker') {
       return executeChannel(options, this.buildChannelConfig(options, effective));
     }
-    return super.execute(options);
+    return collectClaude(this.cli({ ...options, stream: false }));
   }
 
   override async *executeStream(options: ExecuteOptions): AsyncIterable<ProviderEvent> {
@@ -284,7 +248,7 @@ export class ClaudeProvider extends BaseProvider {
       yield* executeStreamChannel(options, this.buildChannelConfig(options, effective));
       return;
     }
-    yield* super.executeStream(options);
+    yield* this.cli({ ...options, stream: true });
   }
 
   override async checkHealth(): Promise<HealthStatus> {

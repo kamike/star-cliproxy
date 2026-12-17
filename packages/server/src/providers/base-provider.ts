@@ -210,14 +210,13 @@ export abstract class BaseProvider {
     return this.config.working_dir ?? tmpdir();
   }
 
-  protected spawnProcess(args: string[]): ChildProcess {
+  protected spawnProcess(args: string[], shell = process.platform === 'win32'): ChildProcess {
     // Windows에서 npm global CLI(.cmd)는 shell 경유 필수
-    const isWin = process.platform === 'win32';
     const child = spawn(this.config.cli_path, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: this.getCleanEnv(),
       cwd: this.workingDir,
-      shell: isWin,
+      shell,
     });
     trackProcess(child);
     return child;
@@ -320,7 +319,7 @@ export function gracefulKill(child: ChildProcess, timeoutMs = 3000): void {
   if (child.killed) return;
   child.kill('SIGTERM');
   const killTimer = setTimeout(() => {
-    if (!child.killed) {
+    if (child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
     }
   }, timeoutMs);

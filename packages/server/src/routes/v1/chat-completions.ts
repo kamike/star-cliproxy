@@ -1,3 +1,4 @@
+import { ClaudeFailure } from '../../providers/claude-cli.js';
 import type { FastifyInstance } from 'fastify';
 import type {
   ChatCompletionRequest,
@@ -181,7 +182,8 @@ function sanitizeProviderError(message: string): string {
 function safeWrite(raw: NodeJS.WritableStream, data: string): boolean {
   try {
     if ((raw as unknown as Record<string, unknown>).destroyed || (raw as unknown as Record<string, unknown>).writableEnded) return false;
-    return raw.write(data);
+    raw.write(data);
+    return true; // write(false) signals backpressure.
   } catch {
     return false;
   }
@@ -288,7 +290,7 @@ export function registerChatCompletionsRoute(
       }
 
       // model명 sanitize
-      body.model = sanitizeString(body.model);
+      if (!deps.router.claudeOnly) body.model = sanitizeString(body.model);
 
       // structured output 요청 형태 검증 (프로바이더 지원 여부는 라우팅 후 판단)
       if (body.response_format != null) {
@@ -319,7 +321,7 @@ export function registerChatCompletionsRoute(
       if (routes.length === 0) {
         return reply.status(400).send({
           error: {
-            message: `Model "${body.model}" not found. Check model mappings.`,
+            message: deps.router.claudeOnly ? 'Expected a complete Claude model ID.' : `Model "${body.model}" not found. Check model mappings.`,
             type: 'invalid_request_error',
             param: 'model',
             code: 'model_not_found',
@@ -363,7 +365,7 @@ export function registerChatCompletionsRoute(
       // tool call에는 매 요청마다 새 call ID가 필요하고 tools/tool_choice도 기존 캐시 키에
       // 포함되지 않으므로 캐시하지 않는다. response_format도 캐시 키 밖이라, 캐시했다면
       // 스키마 없는 응답과 스키마 준수 응답이 서로 섞여 반환된다. 일반 텍스트 요청의 기존 캐시 동작은 유지한다.
-      const requestHash = !body.stream
+      const requestHash = !deps.router.claudeOnly && !body.stream
         && !(body.tools && body.tools.length > 0)
         && !body.response_format
         ? deps.cache.generateHash(body.model, body.messages)
@@ -459,7 +461,7 @@ export function registerChatCompletionsRoute(
         });
 
         // 디버그 캡처
-        const debugEnabled = deps.debug.isEnabled(body.model);
+        const debugEnabled = route.provider !== 'claude' && deps.debug.isEnabled(body.model);
         let debugCapture: DebugCaptureInfo | undefined;
         let debugLogId: string | undefined;
         const onDebug = debugEnabled
@@ -479,98 +481,104 @@ export function registerChatCompletionsRoute(
           });
         }
 
+        const abortController = new AbortController();
+        const onClientClose = () => { if (!reply.raw.writableEnded) abortController.abort(); };
+        reply.raw.once('close', onClientClose);
+        if (reply.raw.destroyed) abortController.abort();
         try {
           if (body.stream) {
-            // 클라이언트 연결 끊김 감지용 AbortController (큐 외부에서 생성하여 대기 중에도 감지)
-            const abortController = new AbortController();
-            // 이른 스트리밍 실패로 폴백할 때 close 리스너가 누적되지 않도록 named handler로 등록하고
-            // 스트리밍 종료(성공/에러/예외) 시 finally에서 반드시 제거한다.
-            const onClientClose = () => abortController.abort();
-            request.raw.once('close', onClientClose);
-
-            try {
-            // 스트리밍도 큐를 통해 동시성 제한 적용 (BUG-01 수정)
             await deps.queue.enqueue(route.provider, async () => {
-            // 큐 대기 중 클라이언트가 이미 연결을 끊었으면 조기 종료
-            if (abortController.signal.aborted) return;
+              // 큐 대기 중 클라이언트가 이미 연결을 끊었으면 조기 종료
+              if (abortController.signal.aborted) throw new ClaudeFailure('cancelled');
 
-            // 스트리밍 응답
-            // reply.raw 직접 쓰기 시 Fastify CORS 미들웨어가 우회되므로 수동 추가
-            const origin = request.headers.origin;
-            reply.raw.writeHead(200, {
-              'Content-Type': 'text/event-stream',
-              'Cache-Control': 'no-cache',
-              'Connection': 'keep-alive',
-              'X-Request-ID': requestId,
-              ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
-              ...(routes.indexOf(route) > 0 ? { 'X-Fallback-Provider': route.provider } : {}),
-              ...(routeUnsupportedParams.length > 0 ? { 'X-Unsupported-Params': routeUnsupportedParams.join(',') } : {}),
-            });
+              // 스트리밍 응답
+              const startStream = () => {
+                // reply.raw 직접 쓰기 시 Fastify CORS 미들웨어가 우회되므로 수동 추가
+                const origin = request.headers.origin;
+                reply.raw.writeHead(200, {
+                  'Content-Type': 'text/event-stream',
+                  'Cache-Control': 'no-cache',
+                  'Connection': 'keep-alive',
+                  'X-Request-ID': requestId,
+                  ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
+                  ...(routes.indexOf(route) > 0 ? { 'X-Fallback-Provider': route.provider } : {}),
+                  ...(routeUnsupportedParams.length > 0 ? { 'X-Unsupported-Params': routeUnsupportedParams.join(',') } : {}),
+                });
 
-            // 스트림 단위 include_reasoning 결정 (body > mapping > false)
-            const streamIncludeReasoning = bodyIncludeReasoning ?? (route.includeReasoning ?? false);
-            const sseOptions = { includeReasoning: streamIncludeReasoning };
-            // 사용자가 추론 노출 정책을 명시적으로 설정한 경우(true/false 모두)에만 splitter 활성.
-            // 비추론 모델에 잘못 적용해서 답변이 reasoning 박스로 가는 사고 방지 — null/상속이면 통과.
-            const reasoningExplicit = bodyIncludeReasoning !== undefined
-              || (route.includeReasoning !== null && route.includeReasoning !== undefined);
-            // splitter는 백엔드가 reasoning을 별도 필드로 분리하지 않고 content에 마커와 함께 보내는 경우를 위함.
-            const streamSplitter = reasoningExplicit && !structuredRequested ? new ReasoningSplitter() : null;
+                const roleChunk = formatAsSSE(
+                  { type: 'delta', content: '' },
+                  requestId,
+                  body.model,
+                  sseOptions,
+                );
+                if (roleChunk) safeWrite(reply.raw, roleChunk);
+              };
+              // 스트림 단위 include_reasoning 결정 (body > mapping > false)
+              const streamIncludeReasoning = bodyIncludeReasoning ?? (route.includeReasoning ?? false);
+              const sseOptions = { includeReasoning: streamIncludeReasoning };
+              // 사용자가 추론 노출 정책을 명시적으로 설정한 경우(true/false 모두)에만 splitter 활성.
+              // 비추론 모델에 잘못 적용해서 답변이 reasoning 박스로 가는 사고 방지 — null/상속이면 통과.
+              const reasoningExplicit = bodyIncludeReasoning !== undefined
+                || (route.includeReasoning !== null && route.includeReasoning !== undefined);
+              // splitter는 백엔드가 reasoning을 별도 필드로 분리하지 않고 content에 마커와 함께 보내는 경우를 위함.
+              const streamSplitter = !deps.router.claudeOnly && reasoningExplicit && !structuredRequested ? new ReasoningSplitter() : null;
 
-            const roleChunk = formatAsSSE(
-              { type: 'delta', content: '' },
-              requestId,
-              body.model,
-              sseOptions,
-            );
-            if (roleChunk) safeWrite(reply.raw, roleChunk);
 
-            let totalContent = '';
-            let ttfbMs: number | undefined;
-            // usage 이벤트에서 실제 토큰 사용량 캡처
-            let streamUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
+              let totalContent = '';
+              let size = 0;
+              let ttfbMs: number | undefined;
+              // usage 이벤트에서 실제 토큰 사용량 캡처
+              let streamUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
 
-            const streamIterator = provider.executeStream({
-              messages: body.messages,
-              model: route.actualModel,
-              stream: true,
-              maxTokens: body.max_tokens,
-              temperature: body.temperature,
-              signal: abortController.signal,
-              onDebug,
-              clientKey,
-              reasoningEffort: bodyReasoningEffort ?? route.reasoningEffort,
-              providerOverrides: route.providerOverrides,
-              extraBody: route.extraBody,
-              tools: body.tools,
-              toolChoice: body.tool_choice,
-              chatResponseFormat: body.response_format,
-            });
+              const streamIterator = provider.executeStream({
+                messages: body.messages,
+                model: route.actualModel,
+                stream: true,
+                maxTokens: body.max_tokens,
+                temperature: body.temperature,
+                signal: abortController.signal,
+                onDebug,
+                clientKey,
+                reasoningEffort: bodyReasoningEffort ?? route.reasoningEffort,
+                providerOverrides: route.providerOverrides,
+                extraBody: route.extraBody,
+                tools: body.tools,
+                toolChoice: body.tool_choice,
+                chatResponseFormat: body.response_format,
+              });
 
-            // text_delta 안의 마커를 splitter로 잘라서 thinking/text_delta로 재분배하는 헬퍼.
-            // splitter가 비활성이거나 일반 이벤트면 원본 그대로 emit.
-            const emitTextDelta = (text: string): boolean => {
-              if (!streamSplitter || !text) {
-                const sse = formatAsSSE({ type: 'text_delta', text }, requestId, body.model, sseOptions);
-                if (sse && !safeWrite(reply.raw, sse)) return false;
-                totalContent += text;
+              // text_delta 안의 마커를 splitter로 잘라서 thinking/text_delta로 재분배하는 헬퍼.
+              // splitter가 비활성이거나 일반 이벤트면 원본 그대로 emit.
+              const emitTextDelta = (text: string): boolean => {
+                if (!streamSplitter || !text) {
+                  const sse = formatAsSSE({ type: 'text_delta', text }, requestId, body.model, sseOptions);
+                  if (sse && !safeWrite(reply.raw, sse)) return false;
+                  totalContent += text;
+                  return true;
+                }
+                const split = streamSplitter.push(text);
+                if (split.reasoning) {
+                  const sse = formatAsSSE({ type: 'thinking', text: split.reasoning }, requestId, body.model, sseOptions);
+                  if (sse && !safeWrite(reply.raw, sse)) return false;
+                }
+                if (split.content) {
+                  const sse = formatAsSSE({ type: 'text_delta', text: split.content }, requestId, body.model, sseOptions);
+                  if (sse && !safeWrite(reply.raw, sse)) return false;
+                  totalContent += split.content;
+                }
                 return true;
-              }
-              const split = streamSplitter.push(text);
-              if (split.reasoning) {
-                const sse = formatAsSSE({ type: 'thinking', text: split.reasoning }, requestId, body.model, sseOptions);
-                if (sse && !safeWrite(reply.raw, sse)) return false;
-              }
-              if (split.content) {
-                const sse = formatAsSSE({ type: 'text_delta', text: split.content }, requestId, body.model, sseOptions);
-                if (sse && !safeWrite(reply.raw, sse)) return false;
-                totalContent += split.content;
-              }
-              return true;
-            };
+              };
 
-            try {
               for await (const event of streamIterator) {
+                if (abortController.signal.aborted) throw new ClaudeFailure('cancelled');
+                if (route.provider === 'claude' && (event.type === 'error' || (event.type === 'done' && event.finishReason === 'error'))) {
+                  throw new ClaudeFailure('cli_error');
+                }
+                if (deps.router.claudeOnly) {
+                  size += event.type === 'text_delta' ? event.text.length : event.type === 'tool_use' ? event.input.length : 0;
+                  if (size > v.maxResponseLength) throw new ClaudeFailure('response_limit');
+                }
+                if (event.type !== 'usage' && !reply.raw.headersSent) startStream();
                 if (!ttfbMs) {
                   ttfbMs = Date.now() - startTime;
                 }
@@ -611,13 +619,11 @@ export function registerChatCompletionsRoute(
                   totalContent += tail.content;
                 }
               }
-            } catch (streamErr) {
-              // 헤더 전송 후 에러: 스트림 에러 이벤트 전송 후 종료 (폴백 불가)
-              const errMsg = streamErr instanceof Error ? streamErr.message : 'Stream interrupted';
-              safeWrite(reply.raw, `data: ${JSON.stringify({ error: { message: errMsg } })}\n\n`);
-              safeWrite(reply.raw, 'data: [DONE]\n\n');
+              if (abortController.signal.aborted) throw new ClaudeFailure('cancelled');
+              if (!reply.raw.headersSent) throw new ClaudeFailure('empty_response');
               reply.raw.end();
 
+              const streamLatency = Date.now() - startTime;
               logRequest({
                 requestId,
                 apiKeyId,
@@ -625,62 +631,35 @@ export function registerChatCompletionsRoute(
                 provider: route.provider,
                 actualModel: route.actualModel,
                 reasoningEffort: bodyReasoningEffort ?? route.reasoningEffort,
-                status: 'error',
-                statusCode: 200,
-                latencyMs: Date.now() - startTime,
-                isStream: true,
-                errorMessage: errMsg,
-              });
-
-              deps.activeRequests.finish(requestId);
-              deps.healthChecker.onRequestFailure(route.provider);
-              return;
-            }
-
-            reply.raw.end();
-
-            const streamLatency = Date.now() - startTime;
-            logRequest({
-              requestId,
-              apiKeyId,
-              modelAlias: body.model,
-              provider: route.provider,
-              actualModel: route.actualModel,
-              reasoningEffort: bodyReasoningEffort ?? route.reasoningEffort,
-              status: 'success',
-              statusCode: 200,
-              // ADD-05: 실제 토큰 수 사용 (없으면 completionTokens만 추정)
-              promptTokens: streamUsage?.promptTokens ?? 0,
-              completionTokens: streamUsage?.completionTokens ?? Math.ceil(totalContent.length / 4),
-              totalTokens: streamUsage?.totalTokens ?? Math.ceil(totalContent.length / 4),
-              latencyMs: streamLatency,
-              ttfbMs,
-              isStream: true,
-            });
-
-            if (debugLogId && debugCapture) {
-              deps.debug.logComplete(debugLogId, {
-                requestId,
-                cliArgs: debugCapture.cliArgs,
-                streamLines: debugCapture.streamLines,
-                httpRequest: debugCapture.httpRequest,
-                httpResponse: debugCapture.httpResponse,
-                httpStreamLines: debugCapture.httpStreamLines,
-                rawResponseText: debugCapture.rawResponseText,
-                parsedContent: totalContent,
-                tokenUsage: streamUsage,
                 status: 'success',
+                statusCode: 200,
+                // ADD-05: 실제 토큰 수 사용 (없으면 completionTokens만 추정)
+                promptTokens: streamUsage?.promptTokens ?? 0,
+                completionTokens: streamUsage?.completionTokens ?? Math.ceil(totalContent.length / 4),
+                totalTokens: streamUsage?.totalTokens ?? Math.ceil(totalContent.length / 4),
                 latencyMs: streamLatency,
+                ttfbMs,
+                isStream: true,
               });
-            }
 
-            deps.activeRequests.finish(requestId);
+              if (debugLogId && debugCapture) {
+                deps.debug.logComplete(debugLogId, {
+                  requestId,
+                  cliArgs: debugCapture.cliArgs,
+                  streamLines: debugCapture.streamLines,
+                  httpRequest: debugCapture.httpRequest,
+                  httpResponse: debugCapture.httpResponse,
+                  httpStreamLines: debugCapture.httpStreamLines,
+                  rawResponseText: debugCapture.rawResponseText,
+                  parsedContent: totalContent,
+                  tokenUsage: streamUsage,
+                  status: 'success',
+                  latencyMs: streamLatency,
+                });
+              }
             }); // queue.enqueue 끝
 
             return;
-            } finally {
-              request.raw.removeListener('close', onClientClose);
-            }
           }
 
           // Non-streaming 응답
@@ -690,6 +669,7 @@ export function registerChatCompletionsRoute(
               messages: body.messages,
               model: route.actualModel,
               stream: false,
+              signal: abortController.signal,
               maxTokens: body.max_tokens,
               temperature: body.temperature,
               onDebug,
@@ -704,9 +684,15 @@ export function registerChatCompletionsRoute(
           );
 
           // 추론 본문 분리: provider가 reasoning을 분리해 보냈으면 그대로, 아니면 content 안의 마커로 split.
+          if (abortController.signal.aborted) throw new ClaudeFailure('cancelled');
+          if (route.provider === 'claude' && result.finishReason === 'error') throw new ClaudeFailure('cli_error');
+          const toolSize = result.toolCalls?.reduce((n, t) => n + t.function.arguments.length, 0) ?? 0;
+          if (deps.router.claudeOnly && result.content.length + toolSize > v.maxResponseLength) {
+            throw new ClaudeFailure('response_limit');
+          }
           let content = result.content;
           let reasoning = result.reasoning ?? '';
-          if (!reasoning && !structuredRequested) {
+          if (!deps.router.claudeOnly && !reasoning && !structuredRequested) {
             const split = splitReasoning(content);
             if (split.reasoning) {
               reasoning = split.reasoning;
@@ -809,11 +795,13 @@ export function registerChatCompletionsRoute(
             });
           }
 
-          deps.activeRequests.finish(requestId);
           return reply.status(200).send(response);
         } catch (err) {
-          lastError = err instanceof Error ? err : new Error(String(err));
-          const isTimeout = lastError.message.includes('timed out');
+          const failure = err instanceof ClaudeFailure ? err
+            : deps.router.claudeOnly ? new ClaudeFailure('cli_error') : undefined;
+          lastError = failure ?? (err instanceof Error ? err : new Error(String(err)));
+          const isTimeout = failure?.category === 'timeout' || lastError.message.includes('timed out');
+          const cancelled = abortController.signal.aborted || failure?.category === 'cancelled';
 
           const errLatency = Date.now() - startTime;
           logRequest({
@@ -823,8 +811,8 @@ export function registerChatCompletionsRoute(
             provider: route.provider,
             actualModel: route.actualModel,
             reasoningEffort: bodyReasoningEffort ?? route.reasoningEffort,
-            status: isTimeout ? 'timeout' : 'error',
-            statusCode: isTimeout ? 504 : 502,
+            status: cancelled ? 'cancelled' : isTimeout ? 'timeout' : 'error',
+            statusCode: cancelled ? 499 : failure?.status ?? (isTimeout ? 504 : 502),
             latencyMs: errLatency,
             isStream: body.stream ?? false,
             errorMessage: lastError.message,
@@ -847,9 +835,22 @@ export function registerChatCompletionsRoute(
             });
           }
 
-          deps.activeRequests.finish(requestId);
+          if (cancelled) return;
+          const error = { error: { type: failure?.type ?? 'provider_error', message: failure?.message ?? 'Stream interrupted' } };
+          if (reply.raw.headersSent) {
+            safeWrite(reply.raw, `data: ${JSON.stringify(error)}\n\n`);
+            reply.raw.end();
+            return;
+          }
+          if (failure && (deps.router.claudeOnly || route === routes.at(-1))) {
+            reply.header('X-Request-ID', requestId);
+            return reply.status(failure.status).send(error);
+          }
           deps.healthChecker.onRequestFailure(route.provider);
           continue;
+        } finally {
+          reply.raw.removeListener('close', onClientClose);
+          deps.activeRequests.finish(requestId);
         }
       }
 

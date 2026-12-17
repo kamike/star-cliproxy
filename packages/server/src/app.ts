@@ -45,10 +45,27 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     throw new Error('ADMIN_TOKEN must be set. Set it in .env or config.yaml.');
   }
 
+  const claudeOnly = config.routingMode === 'claude-cli';
+  if (claudeOnly) {
+    const claude = config.providers.claude;
+    if (!claude?.enabled || (claude.mode ?? 'cli') !== 'cli' || !claude.cli_path
+        || Object.entries(config.providers).some(([name, p]) => name !== 'claude' && p.enabled)
+        || config.plugins.length || Object.values(config.toolBridgeProviders).some(p => p.enabled)
+        || claude.channel_options?.managed || claude.extra_args.length || !config.auth.enabled) {
+      throw new Error('routing_mode=claude-cli requires auth and only enabled claude (mode=cli), without extra_args, plugins or bridges');
+    }
+  }
+
   // DB 초기화
   await initDatabase(config.database.path);
 
-  // 시드 데이터 (초기 API 키, 모델 매핑)
+  // Check persisted settings before seeding keys or starting background services.
+  if (claudeOnly) {
+    const saved = await loadProviderConfigFromDb('claude');
+    if (saved?.enabled === false || (saved?.mode ?? 'cli') !== 'cli' || saved?.channel_options?.managed) {
+      throw new Error('routing_mode=claude-cli conflicts with saved provider_config:claude');
+    }
+  }
   await seedDatabase(config);
 
   // Provider 레지스트리 (빌트인)
@@ -100,7 +117,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
   let currentValidation: ValidationConfig = savedValidation ?? { ...config.validation };
 
   // 서비스
-  const router = new ModelRouter(registry);
+  const router = new ModelRouter(registry, claudeOnly);
   const queueManager = new QueueManager();
   const rateLimiter = new RateLimiter(savedRateLimits);
   const healthChecker = new HealthChecker(registry);
@@ -116,13 +133,13 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
   }
 
   // DB에서 제네릭 프로바이더 로드 및 등록
-  await loadGenericProviders(registry, queueManager, {
+  if (!claudeOnly) await loadGenericProviders(registry, queueManager, {
     info: (msg) => console.log(msg),
     warn: (msg) => console.warn(msg),
   });
 
   // DB에서 HTTP 프로바이더 로드 및 등록
-  await loadHttpProviders(registry, queueManager, {
+  if (!claudeOnly) await loadHttpProviders(registry, queueManager, {
     info: (msg) => console.log(msg),
     warn: (msg) => console.warn(msg),
   });
@@ -144,7 +161,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
   // Fastify 앱
   const app = Fastify({
     bodyLimit: config.validation.bodyLimitBytes,
-    logger: {
+    logger: claudeOnly ? false : {
       level: 'info',
       transport: {
         target: 'pino-pretty',
@@ -231,7 +248,8 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
       url: '/v1/chat/completions',
       headers: {
         'content-type': 'application/json',
-        authorization: request.headers.authorization,
+        ...(request.headers.authorization && { authorization: request.headers.authorization }),
+        ...(request.headers['x-api-key'] && { 'x-api-key': request.headers['x-api-key'] }),
       },
       payload: JSON.stringify(redirectBody),
     });
@@ -248,23 +266,31 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     }
 
     const choice = (chatResult.choices as Array<Record<string, unknown>>)?.[0];
-    const msg = choice?.message as Record<string, string> | undefined;
+    const msg = choice?.message as { content?: string; tool_calls?: Array<{
+      id: string; function: { name: string; arguments: string };
+    }> } | undefined;
     const content = msg?.content ?? '';
     const respId = (chatResult.id as string) ?? `resp_${Date.now()}`;
     const model = (chatResult.model as string) ?? (body.model as string);
     const usage = chatResult.usage as Record<string, number> | undefined;
 
+    const calls = (msg?.tool_calls ?? []).map(call => ({
+      type: 'function_call', id: `fc_${call.id}`, call_id: call.id,
+      name: call.function.name, arguments: call.function.arguments, status: 'completed',
+    }));
+    const incomplete = choice?.finish_reason === 'length';
     const responsesResult = {
       id: respId,
       object: 'response',
       created_at: (chatResult.created as number) ?? Math.floor(Date.now() / 1000),
-      status: 'completed',
+      status: incomplete ? 'incomplete' : 'completed',
+      ...(incomplete && { incomplete_details: { reason: 'max_output_tokens' } }),
       model,
-      output: [{
+      output: [...(content ? [{
         type: 'message',
         role: 'assistant',
         content: [{ type: 'output_text', text: content }],
-      }],
+      }] : []), ...calls],
       usage: usage ? {
         input_tokens: usage.prompt_tokens ?? 0,
         output_tokens: usage.completion_tokens ?? 0,
@@ -272,6 +298,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
       } : undefined,
     };
 
+    reply.header('X-Request-ID', respId);
     if (!wantStream) {
       return reply.status(200).send(responsesResult);
     }
@@ -279,6 +306,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     // 스트리밍 모드: Responses API SSE 형식으로 이벤트 전송
     const origin = request.headers.origin;
     reply.raw.writeHead(200, {
+      'X-Request-ID': respId,
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       'Connection': 'keep-alive',
@@ -294,50 +322,58 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
       response: { ...responsesResult, status: 'in_progress', output: [] },
     });
 
-    // response.output_item.added
-    sse('response.output_item.added', {
-      type: 'response.output_item.added',
-      output_index: 0,
-      item: { type: 'message', role: 'assistant', content: [] },
-    });
+    if (content) {
+      // response.output_item.added
+      sse('response.output_item.added', {
+        type: 'response.output_item.added',
+        output_index: 0,
+        item: { type: 'message', role: 'assistant', content: [] },
+      });
 
-    // response.content_part.added
-    sse('response.content_part.added', {
-      type: 'response.content_part.added',
-      output_index: 0,
-      content_index: 0,
-      part: { type: 'output_text', text: '' },
-    });
-
-    // response.output_text.delta — 청크 단위로 전송
-    const chunkSize = 20;
-    for (let i = 0; i < content.length; i += chunkSize) {
-      sse('response.output_text.delta', {
-        type: 'response.output_text.delta',
+      // response.content_part.added
+      sse('response.content_part.added', {
+        type: 'response.content_part.added',
         output_index: 0,
         content_index: 0,
-        delta: content.substring(i, i + chunkSize),
+        part: { type: 'output_text', text: '' },
+      });
+
+      // response.output_text.delta — 청크 단위로 전송
+      const chunkSize = 20;
+      for (let i = 0; i < content.length; i += chunkSize) {
+        sse('response.output_text.delta', {
+          type: 'response.output_text.delta',
+          output_index: 0,
+          content_index: 0,
+          delta: content.substring(i, i + chunkSize),
+        });
+      }
+
+      // response.output_text.done
+      sse('response.output_text.done', {
+        type: 'response.output_text.done',
+        output_index: 0,
+        content_index: 0,
+        text: content,
+      });
+
+      // response.output_item.done
+      sse('response.output_item.done', {
+        type: 'response.output_item.done',
+        output_index: 0,
+        item: responsesResult.output[0],
       });
     }
-
-    // response.output_text.done
-    sse('response.output_text.done', {
-      type: 'response.output_text.done',
-      output_index: 0,
-      content_index: 0,
-      text: content,
-    });
-
-    // response.output_item.done
-    sse('response.output_item.done', {
-      type: 'response.output_item.done',
-      output_index: 0,
-      item: responsesResult.output[0],
-    });
+    for (const [i, item] of calls.entries()) {
+      const output_index = i + (content ? 1 : 0);
+      sse('response.output_item.added', { type: 'response.output_item.added', output_index, item });
+      sse('response.output_item.done', { type: 'response.output_item.done', output_index, item });
+    }
 
     // response.completed
-    sse('response.completed', {
-      type: 'response.completed',
+    const terminal = incomplete ? 'response.incomplete' : 'response.completed';
+    sse(terminal, {
+      type: terminal,
       response: responsesResult,
     });
 
@@ -367,7 +403,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     cache,
     debug,
   });
-  registerModelsRoute(app);
+  registerModelsRoute(app, claudeOnly ? () => healthChecker.getHealth('claude') : undefined);
   registerImageGenerationsRoute(app, {
     router,
     queue: queueManager,
@@ -409,18 +445,18 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
   registerModelMappingsRoutes(app);
   registerApiKeysRoutes(app);
   registerStatsRoutes(app);
-  registerProvidersRoutes(app, {
+  if (!claudeOnly) registerProvidersRoutes(app, {
     registry,
     healthChecker,
     queueManager,
     defaultConfigs: config.providers,
   });
-  registerChannelBridgeRoutes(app, { defaultConfigs: config.providers });
+  if (!claudeOnly) registerChannelBridgeRoutes(app, { defaultConfigs: config.providers });
   // managed + auto_start면 부팅 시 내장 bridge 자동 시작 (실패해도 서버 부팅은 계속)
-  void maybeAutoStartBridge({ defaultConfigs: config.providers });
-  registerTestModelRoute(app, registry);
+  if (!claudeOnly) void maybeAutoStartBridge({ defaultConfigs: config.providers });
+  if (!claudeOnly) registerTestModelRoute(app, registry);
   registerRateLimitsRoutes(app, rateLimiter, config.rateLimits);
-  registerDebugRoutes(app, debug);
+  if (!claudeOnly) registerDebugRoutes(app, debug);
   registerSettingsRoutes(app, {
     getValidation: () => currentValidation,
     setValidation: (v) => {
@@ -428,7 +464,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
       Object.assign(currentValidation, v);
     },
   });
-  registerExportImportRoutes(app, {
+  if (!claudeOnly) registerExportImportRoutes(app, {
     rateLimiter,
     defaultRateLimits: config.rateLimits,
     getValidation: () => currentValidation,
@@ -438,8 +474,8 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     queueManager,
     healthChecker,
   });
-  registerGenericProviderRoutes(app, { registry, healthChecker, queueManager });
-  registerHttpProviderRoutes(app, { registry, healthChecker, queueManager });
+  if (!claudeOnly) registerGenericProviderRoutes(app, { registry, healthChecker, queueManager });
+  if (!claudeOnly) registerHttpProviderRoutes(app, { registry, healthChecker, queueManager });
   registerDashboardRoute(app, { registry, queueManager, activeRequests });
 
   // 활성 요청 API

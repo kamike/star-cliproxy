@@ -43,15 +43,26 @@ function parseExtraBody(raw: string | null | undefined): Record<string, unknown>
   return undefined;
 }
 
+// Syntax only. No alias resolution, catalog lookup or entitlement inference.
+export function isClaudeModelId(id: unknown): id is string {
+  return typeof id === 'string' && id.length <= 128
+    && /^claude-(?:(?:[a-z][a-z0-9]*-)+\d+|\d+)(?:-[a-z0-9]+)*(?:\[1m\])?$/.test(id);
+}
+
 export class ModelRouter {
   private registry: ProviderRegistry;
 
-  constructor(registry: ProviderRegistry) {
+  constructor(registry: ProviderRegistry, readonly claudeOnly = false) {
     this.registry = registry;
   }
 
   // 모델 alias를 provider + actual_model로 해석 (priority순 폴백 포함)
   async resolve(modelAlias: string): Promise<ResolvedRoute[]> {
+    if (this.claudeOnly) {
+      return isClaudeModelId(modelAlias) && this.registry.getProviderConfig('claude')?.enabled
+        ? [{ provider: 'claude', actualModel: modelAlias }]
+        : [];
+    }
     const db = getDatabase();
 
     const mappings = await db

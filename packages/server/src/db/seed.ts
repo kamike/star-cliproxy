@@ -211,6 +211,7 @@ export async function seedDatabase(config: AppConfig): Promise<void> {
   // (admin/model-mappings)에서 편집한 매핑을 매 재시작마다 클로버링하면 회귀이기 때문.
   // (이슈 #38: "매 재시작 강제 upsert" 제안을 검토 후 additive로 채택.)
   // [followup] config에서 제거/수정한 매핑은 자동 삭제·갱신되지 않는다(추가만). 정리는 대시보드에서.
+  if (config.routingMode === 'claude-cli') return;
   await migrateBuiltinCliMappings();
   await seedKimiCatalog();
 

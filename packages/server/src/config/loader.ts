@@ -189,6 +189,14 @@ export function loadConfig(configPath?: string): AppConfig {
     }
   }
 
+  const routingMode = parsed.data.routing_mode ?? 'mapped';
+  if (routingMode === 'claude-cli') {
+    // Omitted built-ins default to enabled only in mapped mode.
+    for (const [name, provider] of Object.entries(providerConfigs)) {
+      if (name !== 'claude' && !providers?.[name]) provider.enabled = false;
+    }
+  }
+
   // Tool Bridge는 기존 프로바이더와 이름 공간을 공유하지만 별도 종류로 등록한다.
   const toolBridgeProviders: Record<string, ToolBridgeProviderConfig> = {};
   for (const [name, raw] of Object.entries(rawToolBridgeProviders ?? {})) {
@@ -239,6 +247,7 @@ export function loadConfig(configPath?: string): AppConfig {
   }));
 
   return {
+    routingMode,
     server: {
       port: server?.port ?? DEFAULT_SERVER_PORT,
       host: server?.host ?? DEFAULT_HOST,
