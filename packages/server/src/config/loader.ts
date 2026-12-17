@@ -248,6 +248,7 @@ export function loadConfig(configPath?: string): AppConfig {
 
   return {
     routingMode,
+    claudeCatalog: parsed.data.claude_catalog,
     librechatTextPrompt: parsed.data.librechat_text_prompt?.trim() ??
       '本轮仅收到聊天文本。若用户要求分析尚未提供的原文件，请提示通过 LibreChat 附件上传。不得猜测文件内容或尝试访问本机路径。',
     server: {

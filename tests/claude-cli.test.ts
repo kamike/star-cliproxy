@@ -67,11 +67,11 @@ describe('Claude CLI routing', () => {
     expect((await app.inject('/v1/models/' + id)).statusCode).toBe(401);
     expect((await app.inject('/health')).json().providers).toEqual(['claude']);
     const response = await get();
-    expect(response.json().data.map((m: {id: string}) => m.id)).toEqual([id, 'claude-opus-4-6']);
-    expect(response.json().discovery_source).toBe('official_candidates');
+    expect(response.json().data.map((m: {id: string}) => m.id)).toEqual(['claude-opus-4-6', id]);
+    expect(response.json()).toMatchObject({ discovery_source: 'upstream', complete: true, total: 2, catalog: 'claude_code' });
     expect(response.headers['x-model-catalog']).toContain('entitlement=unknown');
     expect((await get('?limit=1')).json().has_more).toBe(true);
-    expect((await get('?after_id=claude-opus-4-6')).json().data).toEqual([]);
+    expect((await get('?after_id=' + id)).json().data).toEqual([]);
     expect((await get('/' + id)).json().id).toBe(id);
     expect((await get('/' + future)).json().error.code).toBe('not_in_catalog');
     expect((await get('/kimi-k3')).statusCode).toBe(404);
@@ -79,6 +79,25 @@ describe('Claude CLI routing', () => {
     expect((await get()).statusCode).toBe(503);
     expect((await get('/' + id)).json().error.code).toBe('catalog_unavailable');
     await getDatabase().update(providerHealth).set({status:'healthy'});
+  });
+
+  it('refreshes for strict sync and never serves a partial or stale catalog on failure', async () => {
+    const file = join(dir, 'models.json');
+    const fresh = () => app.inject({ url: '/v1/models', headers: { ...headers, 'cache-control': 'no-cache, no-store' } });
+    try {
+      writeFileSync(file, JSON.stringify([{ value: 'sonnet', resolvedModel: future }]));
+      expect((await get()).json().total).toBe(2);
+      expect((await fresh()).json().data).toEqual([expect.objectContaining({ id: future })]);
+      expect((await get('/' + future)).statusCode).toBe(200);
+      for (const rows of [[], [{ value: id }, { value: 'opus' }], [{ resolvedModel: '--help' }]]) {
+        writeFileSync(file, JSON.stringify(rows));
+        expect((await fresh()).statusCode).toBe(503);
+      }
+      expect((await get()).statusCode).toBe(503);
+    } finally {
+      rmSync(file, { force: true });
+    }
+    expect((await fresh()).json().total).toBe(2);
   });
 
   it('rejects conflicting providers, flags and disabled authentication', async () => {

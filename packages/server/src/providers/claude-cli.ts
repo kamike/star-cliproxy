@@ -81,6 +81,7 @@ function blocks(content: unknown): ProviderEvent[] {
 // the process exits cleanly. In particular, EOF alone never means end_turn.
 export async function* runClaude(
   spawn: () => ChildProcess, input: string, options: ExecuteOptions, timeoutMs: number,
+  verifyModel = false,
 ): AsyncGenerator<ProviderEvent> {
   if (options.signal?.aborted) throw new ClaudeFailure('cancelled');
   let child: ChildProcess;
@@ -106,6 +107,7 @@ export async function* runClaude(
     child.stdin?.end(input);
     let result: Record<string, unknown> | undefined;
     let hasText = false;
+    let matchedModel = false;
     let tools = 0;
     let output = '';
     const accept = (event: ProviderEvent) => {
@@ -125,6 +127,10 @@ export async function* runClaude(
         } else if (data.type === 'assistant') {
           if (result) throw new ClaudeFailure('invalid_output');
           const message = data.message as Record<string, unknown> | undefined;
+          if (verifyModel) {
+            if (message?.model !== options.model) throw new ClaudeFailure('invalid_output');
+            matchedModel = true;
+          }
           for (const event of blocks(message?.content)) {
             accept(event);
             if (hasText || tools) yield event;
@@ -143,6 +149,9 @@ export async function* runClaude(
     if (failure || code !== 0) throw new ClaudeFailure(failure ?? 'exit_failure', code ?? undefined);
     if (!result) throw new ClaudeFailure(options.stream ? 'interrupted' : 'empty_response', code);
     if (result.type && result.type !== 'result') throw new ClaudeFailure('invalid_output', code);
+    if (verifyModel && (!matchedModel || !hasText || result.subtype !== 'success')) {
+      throw new ClaudeFailure('invalid_output', code);
+    }
     const structured = result.structured_output;
     if (wantsSchemaEnforcement(options.chatResponseFormat) && structured == null) {
       throw new ClaudeFailure('missing_structured_output', code);

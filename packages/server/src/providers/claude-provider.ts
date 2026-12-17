@@ -1,3 +1,4 @@
+import { discoverClaudeModels } from './claude-models.js';
 import { collectClaude, runClaude } from './claude-cli.js';
 import type { ChatResponseFormat, ClaudeChannelOptions, ExecuteOptions, ExecuteResult, ProviderEvent, ProviderConfigYaml, HealthStatus } from '@star-cliproxy/shared';
 import { BaseProvider } from './base-provider.js';
@@ -57,6 +58,20 @@ export function resolveManagedChannelOptions(
 
 export class ClaudeProvider extends BaseProvider {
   readonly name = 'claude' as const;
+
+  discoverModels() {
+    return discoverClaudeModels(this.config.cli_path, this.workingDir, this.getCleanEnv());
+  }
+
+  async probeModel(model: string, timeoutMs: number): Promise<void> {
+    const args = ['-p', '-', '--output-format', 'stream-json', '--verbose', '--model', model,
+      '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--max-turns', '1',
+      '--system-prompt', 'Reply only OK.'];
+    const events = runClaude(() => this.spawnProcess(args, false), 'Reply only OK.',
+      { model, messages: [], stream: true }, timeoutMs, true);
+    // Drain to the terminal result and clean process exit. Never retain probe text.
+    for await (const _event of events) { /* validated by runClaude */ }
+  }
 
   // SDK 모드 전용: 세션 매니저 (lazy 초기화)
   private sessionManager: ClaudeSdkSessionManager | null = null;

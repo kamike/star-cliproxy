@@ -183,6 +183,12 @@ export interface PluginEntry {
 
 export interface AppConfig {
   routingMode?: 'mapped' | 'claude-cli';
+  claudeCatalog?: {
+    ttl_seconds: number;
+    probe_interval_seconds: number;
+    probe_timeout_ms: number;
+    legacy_models: string[];
+  };
   librechatTextPrompt?: string;
   server: ServerConfig;
   dashboard: DashboardConfig;

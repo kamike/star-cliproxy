@@ -27,14 +27,38 @@ providers:
 - 仍加载状态库的请求速率、校验、Claude 并发和超时等运行时配置。已存 `provider_config:claude` 禁用 Claude、选择其他模式或启用托管桥会阻止启动。旧 HTTP 和通用 CLI 记录不注册，映射不补种、不迁移、不参与请求。此模式不提供运行时切换 provider、导入导出、调试捕获及后台试聊等入口。关闭时恢复原配置或改为 `routing_mode: mapped`，重启。恢复多厂商时也请恢复原有的 provider 启停设置。
 - 仍使用 `x-api-key` 或 `Authorization: Bearer`。现有代理 Key 表含启用、过期与 RPM/RPD 限制，没有逐 Key 模型白名单列。分组、账号和模型授权仍需由 Sub2API 管理。代理维持队列、请求体、消息和响应长度限制，透传模式不使用聊天缓存。CLI 继承现有运行用户的环境，代理认证变量在启动和子进程创建时清除。需独立核对运行用户、CLI 设置和上游来源，代理无法保证 CLI 服务端内部的模型选择。
 
-## 请求与候选目录
+## 请求与实时模型目录
 
 `POST /v1/messages` 和 `/v1/chat/completions` 在查映射之前选择唯一 Claude provider，`/v1/responses` 经内部 Chat Completions 适配，仍先取完整结果再生成 Responses 事件。模型必须是长度不超过 128 的完整 `claude-` 名称，含版本数字，使用小写 ASCII 字母、数字、分隔连字符，可带末尾 `[1m]`。不接受短别名、空值、空白、NUL、选项或跨厂商名称。通过语法检查只代表可以交给 CLI。代理按单独的 `--model` 和原始值传参，不拼 shell，不加回退参数，不查目录做路由。Windows 需要可直接执行的 CLI 文件。Messages 仍沿用文本转换，不能据此推断任意输入工具、图片、采样参数或 `max_tokens` 已被 CLI 原生支持。
 
-本机 Claude Code 2.1.337 帮助提供 `--model`，未见可独立获取账号全部完整 ID 的命令。锁定的 `@anthropic-ai/claude-agent-sdk@0.2.85` 在 `sdk.d.ts` 的 `Options.model` 文档中列出 `claude-sonnet-4-6` 和 `claude-opus-4-6`。本实现采用这两个官方示例作为有限候选。SDK 的 `Query.supportedModels()` 依附会话，无法由该类型契约确认返回的是当前订阅账号所有获准的完整 ID。目录读取不创建 SDK 对话、不调用付费探测、不读取 OAuth 文件、不请求 API Key 专用目录。
+代理通过 Agent SDK 的 `initializationResult()` 获取本机 Claude Code 选择器和账号信息。初始化不发送聊天消息。代理取每行的 `resolvedModel` 或已经是完整 ID 的 `value`，去重并排序。任一项无法解析、空目录、CLI 不健康或初始化超时（15 秒）时返回 `503 catalog_unavailable`。
 
-- `GET /v1/models` 保留 `object: list` 与 `data[].id`，支持 `limit`（1–1000）、`after_id` 或 `before_id`，返回 `first_id`、`last_id`、`has_more`。`created: 0` 表示没有可靠创建时间。`X-Model-Catalog`、`discovery_source: official_candidates` 和 `entitlement: unknown` 表明目录范围。空的末页只表示已遍历候选，不能推断账号没有权益。
-- `GET /v1/models/:id` 未收录返回 `404 not_in_catalog`。未确认 CLI 健康时列表和详情返回 `503 catalog_unavailable`。健康检查只运行 `--version`，不能证明已登录或具备模型权益。不要把候选、空页或 503 应用为严格同步结果。Sub2API 应使用已有厂商目录并保留原白名单，严格同步只做预览。当地版本若拒绝非 `upstream` 来源，应保留拒绝并取消窗口。
+### 历史模型验证与缓存
+
+可在 YAML 顶层配置候选模型。省略 `legacy_models` 或设为空数组时关闭验证。以下示例中的每个候选模型都可能消耗调用额度。
+
+```yaml
+claude_catalog:
+  ttl_seconds: 600
+  probe_interval_seconds: 86400
+  probe_timeout_ms: 120000
+  legacy_models:
+    - claude-sonnet-4-6
+    - claude-opus-4-6
+    - claude-haiku-4-5-20251001
+    - claude-opus-4-7
+    - claude-opus-4-8
+    - claude-sonnet-4-5-20250929
+    - claude-opus-4-5-20251101
+    - claude-sonnet-5
+    - claude-opus-5
+```
+
+- `ttl_seconds` 控制选择器的内存缓存，默认 600 秒，可设 1–86400 秒。首页或详情带 `Cache-Control: no-cache` 或 `no-store` 可刷新选择器。并发刷新共享一次初始化。游标页复用目录。
+- `probe_interval_seconds` 为每个旧模型两次验证的间隔，默认 86400 秒，可设 60–2592000 秒。成功和失败都从本次完成时开始计时，强制刷新也遵守间隔。到期后在下次查询目录时触发，无访问时不执行。能识别账号或本机配置文件时，SQLite 的 `settings` 表按配置指纹和模型保存状态与时间，不保存请求正文、响应文本或账号明文。账号、工作目录、认证环境或 CLI 设置文件变化可能触发重新验证。无法识别配置时只使用进程内缓存。
+- 最多 32 个候选 ID。代理跳过重复项和已在选择器中的模型，在 Claude 队列中逐个发出单轮短请求，禁用内置工具、外部 MCP 和会话保存。`probe_timeout_ms` 默认 20000 毫秒，可设 100–120000 毫秒。只有带文本的响应、匹配的 assistant 模型 ID、成功终态和正常退出同时满足才加入目录。验证只反映当前 CLI 报告的结果。
+- `GET /v1/models` 支持 `limit`（1–1000）、`after_id` 或 `before_id`，返回 `data[].id`、`first_id`、`last_id`、`has_more` 和 `total`。`verified_legacy_models` 列出整个目录中验证通过的旧模型。`entitlement: unknown` 表示选择器内的模型未经逐个试聊。未列出的完整 ID 仍可透传，详情查询返回 `404 not_in_catalog`。
+- 后台验证期间返回当前已收录的模型及 `complete: false`。已验证过的旧模型复验遇到超时等临时错误时也标记为不完整，直到后续获得明确结果。只在 `complete: true` 时执行 Sub2API 严格同步，且仍需检查替换明细。它代表当前选择器与配置的候选项已处理完毕，未配置的其他旧模型可能被移除。普通同步只追加。
 - 代理优先识别 CLI 结构化错误码。模型不支持、认证失败、明确无权、限流、临时错误和超时分别可返回 400、401、403、429、503/529、504。错误终态、无效输出、异常空结果、非零退出及缺少流式 `result` 默认 502。已发头后只发协议错误，不补正常结束。取消在代理日志记为 `cancelled`。工具、结构化值及 `max_tokens` 等合法终态无需非零 token。没有原始结构化错误的历史失败无法据此确定原因。
 
 ## 本地复验
@@ -46,7 +70,7 @@ npm ci --no-audit --no-fund
 npm run typecheck
 npm run build
 npm test -- --exclude '**/codex-cli-resume.integration.test.ts'
-npm test -- tests/claude-cli.test.ts
+npm test -- tests/claude-cli.test.ts tests/claude-catalog.test.ts
 ```
 
 Dockerfile 的 `server` 目标使用 `tsx` 启动 `packages/server/src/index.ts`，共享包先编译。镜像本身不提供已登录的 Claude Code。`tests/fixtures/claude.cjs` 仅供无真实凭据的隔离测试，工作目录需可写，仅记录模型 argv。

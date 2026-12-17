@@ -1,50 +1,56 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { ClaudeCatalogResult } from '../../providers/claude-models.js';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import { eq } from 'drizzle-orm';
 import type { ModelObject, ModelListResponse } from '@star-cliproxy/shared';
 import { getDatabase } from '../../db/client.js';
 import { modelMappings } from '../../db/schema.js';
 
-// @anthropic-ai/claude-agent-sdk 0.2.85, sdk.d.ts Options.model examples.
-// The CLI has no standalone account catalog command. Never use these for routing.
-const candidates = ['claude-sonnet-4-6', 'claude-opus-4-6'].map(id => ({
-  id, object: 'model' as const, created: 0, owned_by: 'anthropic',
-}));
-
-export function registerModelsRoute(app: FastifyInstance, health?: () => Promise<string>): void {
-  if (health) {
-    const options = {
-      preHandler: async (_request: FastifyRequest, reply: FastifyReply) => {
-        reply.header('Cache-Control', 'no-store');
-        if (await health() !== 'healthy') {
-          return reply.code(503).send({ error: {
-            type: 'api_error', code: 'catalog_unavailable',
-            message: 'Claude CLI health is unconfirmed. Use the vendor catalog in Sub2API and skip strict sync.',
-          } });
-        }
-        reply.header('X-Model-Catalog', 'candidates; claude-agent-sdk=0.2.85; entitlement=unknown');
-      },
+export function registerModelsRoute(app: FastifyInstance, discover?: (refresh: boolean) => Promise<ClaudeCatalogResult>): void {
+  if (discover) {
+    const catalog = async (reply: FastifyReply, refresh: boolean) => {
+      reply.header('Cache-Control', 'no-store');
+      try {
+        const { ids, verified, complete } = await discover(refresh);
+        reply.header('X-Model-Catalog', 'claude_code; entitlement=unknown');
+        const models = ids.map(id => ({ id, object: 'model' as const, created: 0, owned_by: 'anthropic' }));
+        return { models, verified, complete };
+      } catch {
+        reply.code(503).send({ error: {
+          type: 'api_error', code: 'catalog_unavailable',
+          message: 'Could not read the complete Claude Code model list.',
+        } });
+      }
     };
     app.get<{ Querystring: { limit?: string; after_id?: string; before_id?: string } }>(
-      '/v1/models', options, async ({ query }, reply) => {
+      '/v1/models', async ({ query, headers }, reply) => {
         const { limit = '20', after_id, before_id } = query;
-        const cursor = after_id ?? before_id;
-        const index = candidates.findIndex(m => m.id === cursor);
         if (typeof limit !== 'string' || !/^[1-9]\d{0,3}$/.test(limit) || Number(limit) > 1000
-            || (after_id !== undefined && before_id !== undefined) || (cursor !== undefined && index < 0)) {
+            || (after_id !== undefined && before_id !== undefined)) {
           return reply.code(400).send({ error: { type: 'invalid_request_error', message: 'Invalid model cursor or limit.' } });
         }
-        const page = before_id ? candidates.slice(0, index) : candidates.slice(index + 1);
+        const cursor = after_id ?? before_id;
+        const refresh = cursor === undefined && /no-cache|no-store/i.test(headers['cache-control'] ?? '');
+        const result = await catalog(reply, refresh);
+        if (!result) return reply;
+        const { models, verified, complete } = result;
+        const index = models.findIndex(m => m.id === cursor);
+        if (cursor !== undefined && index < 0) {
+          return reply.code(400).send({ error: { type: 'invalid_request_error', message: 'Invalid model cursor.' } });
+        }
+        const page = before_id ? models.slice(0, index) : models.slice(index + 1);
         const data = before_id ? page.slice(-Number(limit)) : page.slice(0, Number(limit));
         return { object: 'list', data, has_more: page.length > data.length,
           first_id: data.at(0)?.id ?? null, last_id: data.at(-1)?.id ?? null,
-          // Sub2API strict replacement requires an authoritative upstream discovery.
-          discovery_source: 'official_candidates', catalog: 'candidates', entitlement: 'unknown' };
+          discovery_source: 'upstream', catalog: 'claude_code', complete, verified_legacy_models: verified,
+          total: models.length, entitlement: 'unknown' };
       });
-    app.get<{ Params: { id: string } }>('/v1/models/:id', options, async ({ params }, reply) => {
-      const found = candidates.find(m => m.id === params.id);
+    app.get<{ Params: { id: string } }>('/v1/models/:id', async ({ params, headers }, reply) => {
+      const result = await catalog(reply, /no-cache|no-store/i.test(headers['cache-control'] ?? ''));
+      if (!result) return reply;
+      const found = result.models.find(m => m.id === params.id);
       if (found) return found;
       return reply.code(404).send({ error: { type: 'not_found_error', code: 'not_in_catalog',
-        message: 'Not listed in the Claude candidate catalog. Account access is unknown.' } });
+        message: 'Not listed in the current Claude Code catalog. Account access is unknown.' } });
     });
     return;
   }

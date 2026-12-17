@@ -1,3 +1,5 @@
+import { ClaudeModelCatalog } from './providers/claude-models.js';
+import { ClaudeProvider } from './providers/claude-provider.js';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import type { AppConfig } from '@star-cliproxy/shared';
@@ -404,7 +406,15 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     cache,
     debug,
   });
-  registerModelsRoute(app, claudeOnly ? () => healthChecker.getHealth('claude') : undefined);
+  const catalog = new ClaudeModelCatalog(config.claudeCatalog);
+  registerModelsRoute(app, claudeOnly ? async refresh => {
+    const provider = registry.get('claude');
+    if (!(provider instanceof ClaudeProvider) || await healthChecker.getHealth('claude') !== 'healthy') {
+      throw new Error('Claude CLI unavailable');
+    }
+    return catalog.list(refresh, () => provider.discoverModels(), (id, timeout) =>
+      queueManager.enqueue('claude', () => provider.probeModel(id, timeout)));
+  } : undefined);
   registerImageGenerationsRoute(app, {
     router,
     queue: queueManager,
@@ -500,6 +510,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
 
   // 종료 처리
   app.addHook('onClose', async () => {
+    catalog.stop();
     healthChecker.stop();
     await rateLimiter.destroy();
     clearInterval(cacheCleanupTimer);

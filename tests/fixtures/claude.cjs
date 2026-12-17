@@ -7,6 +7,23 @@ if (args[0] === '--version') {
   console.log('mock Claude Code');
   process.exit(0);
 }
+if (args.includes('--input-format') && args.includes('stream-json')) {
+  const lines = require('node:readline').createInterface({input: process.stdin});
+  lines.on('line', line => {
+    const msg = JSON.parse(line);
+    if (msg.request?.subtype !== 'initialize') process.exit(2);
+    const file = path.join(process.cwd(), 'models.json');
+    const models = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [
+      { value: 'default', resolvedModel: 'claude-opus-4-6' },
+      { value: 'opus', resolvedModel: 'claude-opus-4-6' },
+      { value: 'claude-sonnet-4-6' },
+    ];
+    console.log(JSON.stringify({type: 'control_response', response: {
+      subtype: 'success', request_id: msg.request_id, response: {models, account: {email: 'test@example.invalid'}},
+    }}));
+  });
+  return;
+}
 const trace = path.join(process.cwd(), 'argv.jsonl');
 fs.appendFileSync(trace, JSON.stringify(args.flatMap((v, i) =>
   v === '--model' ? [[v, args[i + 1]]] : [])) + '\n');
@@ -19,6 +36,19 @@ const fail = code => {
   console.error('PRIVATE_STDERR');
   emit({ ...done, is_error: true, error: code, result: 'PRIVATE_ERROR' });
 };
+if (args.includes('--no-session-persistence')) {
+  const model = args[args.indexOf('--model') + 1];
+  if (!args.includes('--strict-mcp-config') || args[args.indexOf('--tools') + 1] !== ''
+      || args[args.indexOf('--max-turns') + 1] !== '1') process.exit(2);
+  if (model === 'claude-test-1') return fail('model_not_found');
+  if (model === 'claude-test-2') return setTimeout(() => {}, 60000);
+  emit({type: 'assistant', message: {
+    model: model === 'claude-test-3' ? 'claude-other-1' : model,
+    content: [{type: 'text', text: 'OK'}],
+  }});
+  if (model === 'claude-test-4') process.exitCode = 2;
+  return emit({...done, result: 'OK'});
+}
 switch (scenario) {
   case 'check-librechat': {
     const system = args[args.indexOf('--system-prompt') + 1];

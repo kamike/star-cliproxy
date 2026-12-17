@@ -9,6 +9,7 @@
 // - reasoning_effort / provider_overrides 값 정규화는 기존 normalize 함수가 담당 (silently-ignore 유지)
 
 import { z } from 'zod';
+import { isClaudeModelId } from '../services/router.js';
 
 // null → undefined 변환 포함 선택적 필드
 const opt = <T extends z.ZodType>(schema: T) =>
@@ -153,6 +154,12 @@ const pluginSchema = z.object({
 
 export const rawConfigSchema = z.object({
   routing_mode: z.enum(['mapped', 'claude-cli']).optional(),
+  claude_catalog: opt(z.strictObject({
+    ttl_seconds: z.int().min(1).max(86400).default(600),
+    probe_interval_seconds: z.int().min(60).max(2592000).default(86400),
+    probe_timeout_ms: z.int().min(100).max(120000).default(20000),
+    legacy_models: z.array(z.string().refine(isClaudeModelId, 'Expected a full Claude model ID')).max(32).default([]),
+  })),
   librechat_text_prompt: opt(z.string().max(4096).regex(/^[^\x00]*$/)),
   server: opt(serverSchema),
   dashboard: opt(dashboardSchema),
