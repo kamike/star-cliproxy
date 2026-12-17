@@ -134,6 +134,7 @@ export class ClaudeProvider extends BaseProvider {
   // --- CLI 모드 전용 메서드 (기존 동작 유지) ---
 
   protected override getStdinData(options: ExecuteOptions): string {
+    if (options.claudeInput) return options.claudeInput;
     const { userPrompt } = convertMessages(options.messages);
     return userPrompt;
   }
@@ -146,8 +147,11 @@ export class ClaudeProvider extends BaseProvider {
     // non-streaming: json, streaming: stream-json --verbose
     // stream-json은 --verbose 필수 (Claude CLI 요구사항)
     const format = options.stream ? 'stream-json' : 'json';
+    const inputArgs = options.claudeInput
+      ? ['--input-format', 'stream-json', '--no-session-persistence', '--strict-mcp-config', '--tools', '']
+      : ['-'];
     const args: string[] = [
-      '-p', '-', // stdin에서 프롬프트 읽기 (ARG_MAX 제한 우회)
+      '-p', ...inputArgs,
       '--output-format', format,
       '--model', model,
       '--max-turns', '50',
@@ -191,6 +195,8 @@ export class ClaudeProvider extends BaseProvider {
   }
 
   private cli(options: ExecuteOptions) {
+    // Claude Code requires stream-json output even for a non-streaming HTTP request.
+    if (options.claudeInput) options = { ...options, stream: true };
     const args = this.buildArgs(options);
     return runClaude(() => this.spawnProcess(args, false), this.getStdinData(options),
       options, this.getEffectiveConfig(options).timeout_ms);

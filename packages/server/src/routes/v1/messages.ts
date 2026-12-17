@@ -1,3 +1,5 @@
+import type { AttachmentStore } from '../../services/attachment-store.js';
+import { AttachmentError, claudeInput } from '../../services/claude-attachments.js';
 import { ClaudeFailure } from '../../providers/claude-cli.js';
 import type { FastifyInstance } from 'fastify';
 import type { ValidationConfig, ReasoningEffort } from '@star-cliproxy/shared';
@@ -18,6 +20,7 @@ import type { DebugCaptureInfo } from '@star-cliproxy/shared';
 
 interface MessagesDeps {
   librechatTextPrompt?: string;
+  files?: AttachmentStore;
   router: ModelRouter;
   queue: QueueManager;
   rateLimiter: RateLimiter;
@@ -90,7 +93,7 @@ function normalizeContent(content: string | Array<{ type: string; text?: string;
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     return content
-      .filter((block) => block.type === 'text' && typeof block.text === 'string')
+      .filter((block) => block?.type === 'text' && typeof block.text === 'string')
       .map((block) => block.text as string)
       .join('\n');
   }
@@ -295,6 +298,16 @@ export function registerMessagesRoute(
         return reply.status(429).send(makeAnthropicError('rate_limit_error', `Rate limit exceeded. Retry after ${gkResult.retryAfterSeconds} seconds.`));
       }
 
+      let structuredInput: string | undefined;
+      if (deps.router.claudeOnly) {
+        try {
+          structuredInput = await claudeInput(body.messages, v, deps.files, apiKeyId);
+        } catch (error) {
+          if (!(error instanceof AttachmentError)) throw error;
+          return reply.status(400).send(makeAnthropicError('invalid_request_error', error.message));
+        }
+      }
+
       // === 폴백 루프 ===
 
       let lastError: Error | null = null;
@@ -403,6 +416,7 @@ export function registerMessagesRoute(
 
               const streamIterator = provider.executeStream({
                 messages: internalMessages,
+                claudeInput: structuredInput,
                 model: route.actualModel,
                 stream: true,
                 maxTokens: body.max_tokens,
@@ -563,6 +577,7 @@ export function registerMessagesRoute(
             route.provider,
             () => provider.execute({
               messages: internalMessages,
+              claudeInput: structuredInput,
               model: route.actualModel,
               stream: false,
               signal: abortController.signal,

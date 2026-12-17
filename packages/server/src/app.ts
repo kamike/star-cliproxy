@@ -1,3 +1,5 @@
+import { AttachmentStore } from './services/attachment-store.js';
+import { registerFileRoutes } from './routes/v1/files.js';
 import { ClaudeModelCatalog } from './providers/claude-models.js';
 import { ClaudeProvider } from './providers/claude-provider.js';
 import Fastify from 'fastify';
@@ -383,7 +385,10 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
   });
 
   // v1 라우트 등록
+  const files = claudeOnly ? new AttachmentStore() : undefined;
+  if (files) registerFileRoutes(app, files, rateLimiter);
   registerChatCompletionsRoute(app, {
+    files,
     router,
     queue: queueManager,
     rateLimiter,
@@ -395,6 +400,7 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     debug,
   });
   registerMessagesRoute(app, {
+    files,
     librechatTextPrompt: config.librechatTextPrompt,
     router,
     queue: queueManager,

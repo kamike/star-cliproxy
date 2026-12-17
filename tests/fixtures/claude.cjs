@@ -11,6 +11,18 @@ if (args.includes('--input-format') && args.includes('stream-json')) {
   const lines = require('node:readline').createInterface({input: process.stdin});
   lines.on('line', line => {
     const msg = JSON.parse(line);
+    if (msg.type === 'user') {
+      if (msg.message.role !== 'user' || !args.includes('--verbose')
+          || args[args.indexOf('--output-format') + 1] !== 'stream-json'
+          || !args.includes('--no-session-persistence') || args.includes('-')
+          || args[args.indexOf('--tools') + 1] !== '') process.exit(2);
+      const summary = msg.message.content.map(p => p.type === 'text' ? p.text :
+        [p.type, p.source.type, p.source.media_type, require('node:crypto').createHash('sha256')
+          .update(Buffer.from(p.source.data, 'base64')).digest('hex')]);
+      console.log(JSON.stringify({type: 'assistant', message: {content: [{type:'text',text:JSON.stringify(summary)}]}}));
+      console.log(JSON.stringify({type:'result', subtype:'success', result:'', stop_reason:'end_turn'}));
+      return;
+    }
     if (msg.request?.subtype !== 'initialize') process.exit(2);
     const file = path.join(process.cwd(), 'models.json');
     const models = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [

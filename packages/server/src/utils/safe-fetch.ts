@@ -90,6 +90,7 @@ export function guardedLookup(isBlocked: AddressGuard, resolver: typeof dnsLooku
 
 export interface SafeFetchOptions {
   timeoutMs: number;
+  allowRedirects?: boolean;
   maxBytes: number;
 }
 
@@ -183,6 +184,7 @@ export async function fetchWithAddressGuard(
     // 대역폭과 연결을 점유하므로 즉시 끊는다 (agent:false라 재사용할 연결도 없다).
     if (status >= 300 && status < 400 && res.headers.location) {
       res.destroy();
+      if (options.allowRedirects === false) throw new Error('Attachment redirects disabled');
       current = new URL(res.headers.location, current);
       continue;
     }

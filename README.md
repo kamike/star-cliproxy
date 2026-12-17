@@ -2,6 +2,14 @@
 
 # star-cliproxy
 
+> [!IMPORTANT]
+> **本 Fork 新增 Claude 聊天附件支持** · 基于 [starhunt/star-cliproxy](https://github.com/starhunt/star-cliproxy) 独立维护。
+> 可在同一条消息里发送多张截图、PDF 和 UTF-8 文本，也可以先上传文件，再用 `file_id` 追问。
+> 需启用 `routing_mode: claude-cli`，默认的 `mapped` 配置不启用此功能。[中文配置、示例与限制](./docs/claude-attachments.zh-CN.md)
+>
+> **New in this fork — Claude chat attachments.** Send images, PDFs and UTF-8 files through Messages, Chat Completions or Responses. Use the [Claude CLI configuration](./docs/claude-cli-passthrough.zh-CN.md) and a full model ID. The examples below using model aliases apply to mapped mode.
+> Local file IDs expire after one hour or a restart. Remote URLs require an explicit HTTPS host allowlist. [Upload example and API limits](./docs/claude-attachments.zh-CN.md#quick-start)
+
 > Turn the AI CLI **subscriptions you already pay for** (Claude Max, ChatGPT Pro, Gemini, Copilot, Grok, Antigravity) into one **OpenAI-compatible API** — no extra API keys, no per-token billing.
 
 ![Dashboard](docs/images/dashboard.png)
@@ -39,14 +47,14 @@ client.chat.completions.create(
 
 This repo is structured so an agentic CLI can install and configure it for you. Open **Claude Code** or **Codex** in an empty folder and ask:
 
-> "Clone `https://github.com/starhunt/star-cliproxy`, read its README, then install dependencies, build, create `config.yaml` and `.env` (generate a strong `ADMIN_TOKEN` and an `sk-proxy-` prefixed `PROXY_API_KEY`), enable the providers I have installed, and start the backend and dashboard."
+> "Clone `https://github.com/kamike/star-cliproxy`, read its README, then install dependencies, build, create `config.yaml` and `.env` (generate a strong `ADMIN_TOKEN` and an `sk-proxy-` prefixed `PROXY_API_KEY`), enable the providers I have installed, and start the backend and dashboard."
 
 The agent runs the steps below and reports the URLs back to you.
 
 ### Manual
 
 ```bash
-git clone https://github.com/starhunt/star-cliproxy.git
+git clone https://github.com/kamike/star-cliproxy.git
 cd star-cliproxy
 npm install && npm run build
 

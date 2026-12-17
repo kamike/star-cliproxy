@@ -29,7 +29,7 @@ providers:
 
 ## 请求与实时模型目录
 
-`POST /v1/messages` 和 `/v1/chat/completions` 在查映射之前选择唯一 Claude provider，`/v1/responses` 经内部 Chat Completions 适配，仍先取完整结果再生成 Responses 事件。模型必须是长度不超过 128 的完整 `claude-` 名称，含版本数字，使用小写 ASCII 字母、数字、分隔连字符，可带末尾 `[1m]`。不接受短别名、空值、空白、NUL、选项或跨厂商名称。通过语法检查只代表可以交给 CLI。代理按单独的 `--model` 和原始值传参，不拼 shell，不加回退参数，不查目录做路由。Windows 需要可直接执行的 CLI 文件。Messages 仍沿用文本转换，不能据此推断任意输入工具、图片、采样参数或 `max_tokens` 已被 CLI 原生支持。
+`POST /v1/messages` 和 `/v1/chat/completions` 在查映射之前选择唯一 Claude provider，`/v1/responses` 经内部 Chat Completions 适配，仍先取完整结果再生成 Responses 事件。模型必须是长度不超过 128 的完整 `claude-` 名称，含版本数字，使用小写 ASCII 字母、数字、分隔连字符，可带末尾 `[1m]`。不接受短别名、空值、空白、NUL、选项或跨厂商名称。通过语法检查只代表可以交给 CLI。代理按单独的 `--model` 和原始值传参，不拼 shell，不加回退参数，不查目录做路由。Windows 需要可直接执行的 CLI 文件。纯文本沿用原转换。带图片或文档的请求使用 [Claude CLI 结构化输入](./claude-attachments.zh-CN.md)。工具、采样参数与 `max_tokens` 仍受 CLI 限制。
 
 代理通过 Agent SDK 的 `initializationResult()` 获取本机 Claude Code 选择器和账号信息。初始化不发送聊天消息。代理取每行的 `resolvedModel` 或已经是完整 ID 的 `value`，去重并排序。任一项无法解析、空目录、CLI 不健康或初始化超时（15 秒）时返回 `503 catalog_unavailable`。
 

@@ -100,6 +100,8 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
 }
 
 export interface ExecuteOptions {
+  /** Validated, single-event Claude CLI stdin. Never populated from request options. */
+  claudeInput?: string;
   messages: ChatMessage[];
   model: string;
   stream: boolean;

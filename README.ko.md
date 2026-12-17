@@ -2,6 +2,13 @@
 
 # star-cliproxy
 
+> [!IMPORTANT]
+> **이 포크에서 추가한 Claude 채팅 첨부 파일 지원** · [원본 프로젝트](https://github.com/starhunt/star-cliproxy)
+>
+> `routing_mode: claude-cli`와 전체 모델 ID를 사용하면 이미지 여러 장, PDF, UTF-8 텍스트를 한 번에 보낼 수 있습니다.
+> 업로드한 파일은 같은 프록시 API 키로 한 시간 동안 재사용할 수 있으며 서버를 재시작하면 사라집니다.
+> [설정 및 요청 예제](./docs/claude-attachments.zh-CN.md)
+
 > 이미 구독 중인 AI CLI(Claude Max, ChatGPT Pro, Gemini, Copilot, Grok, Antigravity)를 **OpenAI 호환 API** 하나로 묶어줍니다 — 별도 API 키도, 토큰당 과금도 없습니다.
 
 ![Dashboard](docs/images/dashboard.png)
@@ -39,14 +46,14 @@ client.chat.completions.create(
 
 이 저장소는 에이전트형 CLI가 알아서 설치·설정할 수 있도록 구성돼 있습니다. 빈 폴더에서 **Claude Code**나 **Codex**를 열고 이렇게 요청하세요:
 
-> "`https://github.com/starhunt/star-cliproxy`를 클론하고 README를 읽은 뒤, 의존성 설치·빌드, `config.yaml`과 `.env` 생성(강력한 `ADMIN_TOKEN`과 `sk-proxy-`로 시작하는 `PROXY_API_KEY` 발급), 내가 설치한 provider 활성화, 그리고 백엔드와 대시보드 실행까지 해줘."
+> "`https://github.com/kamike/star-cliproxy`를 클론하고 README를 읽은 뒤, 의존성 설치·빌드, `config.yaml`과 `.env` 생성(강력한 `ADMIN_TOKEN`과 `sk-proxy-`로 시작하는 `PROXY_API_KEY` 발급), 내가 설치한 provider 활성화, 그리고 백엔드와 대시보드 실행까지 해줘."
 
 에이전트가 아래 단계를 대신 수행하고 접속 URL을 알려줍니다.
 
 ### 수동 설치
 
 ```bash
-git clone https://github.com/starhunt/star-cliproxy.git
+git clone https://github.com/kamike/star-cliproxy.git
 cd star-cliproxy
 npm install && npm run build
 

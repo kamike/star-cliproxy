@@ -1,3 +1,5 @@
+import type { AttachmentStore } from '../../services/attachment-store.js';
+import { AttachmentError, claudeInput } from '../../services/claude-attachments.js';
 import { ClaudeFailure } from '../../providers/claude-cli.js';
 import type { FastifyInstance } from 'fastify';
 import type {
@@ -24,6 +26,7 @@ import type { DebugService } from '../../services/debug.js';
 import type { DebugCaptureInfo } from '@star-cliproxy/shared';
 
 interface ChatCompletionDeps {
+  files?: AttachmentStore;
   router: ModelRouter;
   queue: QueueManager;
   rateLimiter: RateLimiter;
@@ -257,6 +260,7 @@ export function registerChatCompletionsRoute(
 
       // 메시지별 검증
       let totalPromptLength = 0;
+      const originalMessages = deps.router.claudeOnly ? body.messages.map(m => ({ ...m })) : [];
       for (let i = 0; i < body.messages.length; i++) {
         const msg = body.messages[i];
 
@@ -272,7 +276,9 @@ export function registerChatCompletionsRoute(
 
         // content를 정규화 (OpenAI content parts + 구조화 블록 허용)
         // 멀티모달 array는 array 형태 그대로 보존 — HTTP provider가 vision 모델로 그대로 패스스루
-        const normalizedContent = normalizeMessageContent(msg.content);
+        const input = deps.router.claudeOnly && Array.isArray(msg.content)
+          ? msg.content.filter(p => !['file', 'input_file', 'document'].includes(p?.type)) : msg.content;
+        const normalizedContent = normalizeMessageContent(input);
         msg.content = normalizedContent;
 
         // 길이 제한은 텍스트 부분만으로 측정 (base64 image data는 제외 — bodyLimitBytes로 별도 제한)
@@ -415,6 +421,16 @@ export function registerChatCompletionsRoute(
         });
       }
 
+      let structuredInput: string | undefined;
+      if (deps.router.claudeOnly) {
+        try {
+          structuredInput = await claudeInput(originalMessages, v, deps.files, apiKeyId);
+        } catch (error) {
+          if (!(error instanceof AttachmentError)) throw error;
+          return reply.status(400).send(makeValidationError(error.message, 'messages'));
+        }
+      }
+
       // === 폴백 루프 ===
 
       let lastError: Error | null = null;
@@ -532,6 +548,7 @@ export function registerChatCompletionsRoute(
 
               const streamIterator = provider.executeStream({
                 messages: body.messages,
+                claudeInput: structuredInput,
                 model: route.actualModel,
                 stream: true,
                 maxTokens: body.max_tokens,
@@ -667,6 +684,7 @@ export function registerChatCompletionsRoute(
             route.provider,
             () => provider.execute({
               messages: body.messages,
+              claudeInput: structuredInput,
               model: route.actualModel,
               stream: false,
               signal: abortController.signal,
