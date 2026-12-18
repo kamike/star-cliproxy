@@ -102,6 +102,8 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
 export interface ExecuteOptions {
   /** Validated, single-event Claude CLI stdin. Never populated from request options. */
   claudeInput?: string;
+  /** Only the authenticated claude-cli Messages route can set this isolation policy. */
+  claudeMessages?: { bridge: boolean; single: boolean };
   messages: ChatMessage[];
   model: string;
   stream: boolean;

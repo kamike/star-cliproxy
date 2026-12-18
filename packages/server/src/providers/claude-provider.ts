@@ -1,3 +1,4 @@
+import { clientProtocol } from '../services/claude-client-tools.js';
 import { discoverClaudeModels } from './claude-models.js';
 import { collectClaude, runClaude } from './claude-cli.js';
 import type { ChatResponseFormat, ClaudeChannelOptions, ExecuteOptions, ExecuteResult, ProviderEvent, ProviderConfigYaml, HealthStatus } from '@star-cliproxy/shared';
@@ -154,15 +155,20 @@ export class ClaudeProvider extends BaseProvider {
       '-p', ...inputArgs,
       '--output-format', format,
       '--model', model,
-      '--max-turns', '50',
+      '--max-turns', options.claudeMessages?.bridge ? '3' : '50',
     ];
 
     if (options.stream) {
       args.push('--verbose');
     }
 
-    if (systemPrompt) {
-      args.push('--system-prompt', systemPrompt);
+    if (options.claudeMessages) {
+      args.push('--safe-mode', '--no-chrome', '--disable-slash-commands', '--mcp-config', '{"mcpServers":{}}');
+      if (!options.claudeInput) args.push('--tools', '', '--strict-mcp-config', '--no-session-persistence');
+    }
+    const instructions = [systemPrompt, options.claudeMessages?.bridge ? clientProtocol : ''].filter(Boolean).join('\n\n');
+    if (instructions) {
+      args.push('--system-prompt', instructions);
     }
 
     // Claude CLI는 --max-tokens를 지원하지 않음 (API 전용 옵션)
@@ -237,7 +243,7 @@ export class ClaudeProvider extends BaseProvider {
 
     // 스키마 요청은 완성된 구조화 값 1회 emit으로 통일한다 (structured-output.ts 주석 참고).
     // 실측(claude 2.1.228): delta는 프로즈를 흘리고 최종 result에만 스키마 준수 값이 담긴다.
-    if (shouldBufferStream(options.chatResponseFormat) && effective.mode !== 'sdk' && effective.mode !== 'channel-worker') {
+    if (!options.claudeMessages?.bridge && shouldBufferStream(options.chatResponseFormat) && effective.mode !== 'sdk' && effective.mode !== 'channel-worker') {
       const result = await this.execute({ ...options, stream: false });
       yield { type: 'text_delta', text: result.content };
       yield { type: 'usage', usage: result.usage };

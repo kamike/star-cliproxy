@@ -16,6 +16,30 @@ if (args.includes('--input-format') && args.includes('stream-json')) {
           || args[args.indexOf('--output-format') + 1] !== 'stream-json'
           || !args.includes('--no-session-persistence') || args.includes('-')
           || args[args.indexOf('--tools') + 1] !== '') process.exit(2);
+      if (args.includes('--json-schema')) {
+        if (!args.includes('--safe-mode') || !args.includes('--strict-mcp-config') ||
+            args[args.indexOf('--mcp-config') + 1] !== '{"mcpServers":{}}') process.exit(3);
+        const parts = msg.message.content;
+        const {tools} = JSON.parse(parts[0].text);
+        const text = parts.slice(1).map(p => p.text).join('');
+        const calls = [];
+        let content = 'mock-ok';
+        if (text.includes('fixture-result')) {
+          content = JSON.stringify(parts.slice(1));
+        } else if (text.includes('fixture-request')) {
+          for (const t of tools) {
+            const name = text.includes('wrong-name') ? 'Bash' : t.function.name;
+            const input = name.startsWith('write_file') ? {path:'目录/a b.txt',content:'一行\n"二"\\三'} :
+              {program:'fixture',args:text.includes('bad-type') ? '[]' : ['a b','--text=你好','"','#&$',''],cwd:'/tmp/a b'};
+            calls.push({name,input});
+          }
+          content = '';
+        }
+        const structured_output = {response_type:calls.length ? 'tool_calls' : 'message',content,tool_calls:calls};
+        console.log(JSON.stringify({type:'assistant',message:{content:[{type:'tool_use',name:'StructuredOutput',id:'internal',input:structured_output}]}}));
+        console.log(JSON.stringify({type:'result',subtype:'success',structured_output,stop_reason:'end_turn'}));
+        return;
+      }
       const summary = msg.message.content.map(p => p.type === 'text' ? p.text :
         [p.type, p.source.type, p.source.media_type, require('node:crypto').createHash('sha256')
           .update(Buffer.from(p.source.data, 'base64')).digest('hex')]);
@@ -48,7 +72,7 @@ const fail = code => {
   console.error('PRIVATE_STDERR');
   emit({ ...done, is_error: true, error: code, result: 'PRIVATE_ERROR' });
 };
-if (args.includes('--no-session-persistence')) {
+if (args.includes('--no-session-persistence') && !args.includes('--safe-mode')) {
   const model = args[args.indexOf('--model') + 1];
   if (!args.includes('--strict-mcp-config') || args[args.indexOf('--tools') + 1] !== ''
       || args[args.indexOf('--max-turns') + 1] !== '1') process.exit(2);

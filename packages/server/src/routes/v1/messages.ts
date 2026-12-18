@@ -1,5 +1,6 @@
 import type { AttachmentStore } from '../../services/attachment-store.js';
-import { AttachmentError, claudeInput } from '../../services/claude-attachments.js';
+import { AttachmentError } from '../../services/claude-attachments.js';
+import { prepareClaudeMessages } from '../../services/claude-client-tools.js';
 import { ClaudeFailure } from '../../providers/claude-cli.js';
 import type { FastifyInstance } from 'fastify';
 import type { ValidationConfig, ReasoningEffort } from '@star-cliproxy/shared';
@@ -255,8 +256,8 @@ export function registerMessagesRoute(
       if (body.top_p != null) unsupportedParams.push('top_p');
       if (body.top_k != null) unsupportedParams.push('top_k');
       if (body.stop_sequences != null) unsupportedParams.push('stop_sequences');
-      if (body.tools != null) unsupportedParams.push('tools');
-      if (body.tool_choice != null) unsupportedParams.push('tool_choice');
+      if (!deps.router.claudeOnly && body.tools != null) unsupportedParams.push('tools');
+      if (!deps.router.claudeOnly && body.tool_choice != null) unsupportedParams.push('tool_choice');
       if (body.thinking != null) unsupportedParams.push('thinking');
       if (body.metadata != null) unsupportedParams.push('metadata');
 
@@ -327,18 +328,18 @@ export function registerMessagesRoute(
         return reply.status(429).send(makeAnthropicError('rate_limit_error', `Rate limit exceeded. Retry after ${gkResult.retryAfterSeconds} seconds.`));
       }
 
-      let structuredInput: string | undefined;
+      let cliOptions: Awaited<ReturnType<typeof prepareClaudeMessages>> = {};
       if (deps.router.claudeOnly) {
         try {
-          structuredInput = await claudeInput(body.messages, v, deps.files, apiKeyId);
-          const text = !librechatText && !structuredInput ? libreChatTitleInput(body) : undefined;
+          cliOptions = await prepareClaudeMessages(body, v, deps.files, apiKeyId);
+          const text = !librechatText && !cliOptions.claudeInput ? libreChatTitleInput(body) : undefined;
           if (text) {
             // Reuse the tool-free, non-persistent CLI path. Keep the transcript on stdin.
             internalMessages.splice(0, internalMessages.length,
               { role: 'system', content: [systemContent, titleSystem].filter(Boolean).join('\n\n') },
               { role: 'user', content: text },
             );
-            structuredInput = JSON.stringify({
+            cliOptions.claudeInput = JSON.stringify({
               type: 'user', message: { role: 'user', content: [{ type: 'text', text }] },
             }) + '\n';
           }
@@ -456,7 +457,7 @@ export function registerMessagesRoute(
 
               const streamIterator = provider.executeStream({
                 messages: internalMessages,
-                claudeInput: structuredInput,
+                ...cliOptions,
                 model: route.actualModel,
                 stream: true,
                 maxTokens: body.max_tokens,
@@ -617,7 +618,7 @@ export function registerMessagesRoute(
             route.provider,
             () => provider.execute({
               messages: internalMessages,
-              claudeInput: structuredInput,
+              ...cliOptions,
               model: route.actualModel,
               stream: false,
               signal: abortController.signal,

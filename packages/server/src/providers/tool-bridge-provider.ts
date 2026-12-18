@@ -23,6 +23,7 @@ import { extractTextFromContent } from '../utils/message-converter.js';
 interface ToolBridgeCall {
   name: string;
   arguments_json: string;
+  input?: Record<string, unknown>;
 }
 
 interface ToolBridgeEnvelope {
@@ -191,12 +192,14 @@ export function buildToolBridgeResponseSchema(options: ExecuteOptions): Record<s
       name: policy.allowedNames.length > 0
         ? { type: 'string', enum: policy.allowedNames }
         : { type: 'string' },
-      arguments_json: {
+      ...(options.claudeMessages?.bridge ? {
+        input: { type: 'object', additionalProperties: true, description: 'The exact JSON object for this function, matching its parameters schema.' },
+      } : { arguments_json: {
         type: 'string',
         description: 'A JSON-encoded object containing arguments for the selected function.',
-      },
+      } }),
     },
-    required: ['name', 'arguments_json'],
+    required: ['name', options.claudeMessages?.bridge ? 'input' : 'arguments_json'],
     additionalProperties: false,
   };
 
@@ -209,7 +212,7 @@ export function buildToolBridgeResponseSchema(options: ExecuteOptions): Record<s
         type: 'array',
         items: callItem,
         minItems: policy.requireToolCall ? 1 : 0,
-        ...(policy.allowedNames.length === 0 ? { maxItems: 0 } : {}),
+        ...(policy.allowedNames.length === 0 ? { maxItems: 0 } : options.claudeMessages?.single ? { maxItems: 1 } : {}),
       },
     },
     required: ['response_type', 'content', 'tool_calls'],
@@ -295,14 +298,23 @@ function formatAjvErrors(errors: ErrorObject[] | null | undefined): string {
     .join(', ');
 }
 
-function validateEnvelope(
+export function validateEnvelope(
   envelope: ToolBridgeEnvelope,
   options: ExecuteOptions,
 ): ChatMessageToolCall[] | undefined {
   const policy = resolveToolPolicy(options);
+  if (options.claudeMessages?.single && (envelope?.tool_calls?.length ?? 0) > 1) {
+    throw new Error('disable_parallel_tool_use=true 仅允许一次调用');
+  }
   const schemaValidator = createSchemaValidator();
   const validateEnvelopeShape = schemaValidator.compile(buildToolBridgeResponseSchema(options));
+  const proposed = envelope?.tool_calls;
   if (!validateEnvelopeShape(envelope)) {
+    if (options.claudeMessages?.bridge) {
+      const bad = Array.isArray(proposed) && proposed.find(c => !policy.allowedNames.includes(c?.name));
+      if (bad) throw new Error('未声明工具 ' + String(bad.name).slice(0,128) + '，允许的名称为 ' + policy.allowedNames.join(', '));
+      throw new Error('structured_output 与 tool_choice 或工具名不匹配，' + formatAjvErrors(validateEnvelopeShape.errors));
+    }
     throw new Error(`Tool Bridge 구조화 응답이 유효하지 않습니다: ${formatAjvErrors(validateEnvelopeShape.errors)}`);
   }
 
@@ -329,7 +341,7 @@ function validateEnvelope(
 
     let args: unknown;
     try {
-      args = JSON.parse(call.arguments_json);
+      args = options.claudeMessages?.bridge ? call.input : JSON.parse(call.arguments_json);
     } catch {
       throw new Error(`tool call "${call.name}"의 arguments_json이 유효한 JSON이 아닙니다`);
     }
@@ -347,6 +359,9 @@ function validateEnvelope(
       );
     }
     if (!validateArguments(args)) {
+      if (options.claudeMessages?.bridge) {
+        throw new Error(call.name + ' 参数不符合 input_schema，' + formatAjvErrors(validateArguments.errors));
+      }
       throw new Error(
         `tool call "${call.name}" 인자가 스키마와 맞지 않습니다: ${formatAjvErrors(validateArguments.errors)}`,
       );

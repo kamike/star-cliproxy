@@ -102,16 +102,16 @@ async function attachment(part: Part, deadline: number, files?: AttachmentStore,
 
 // One CLI user event per HTTP request. Multiple events would start multiple model turns.
 export async function claudeInput(
-  messages: ChatMessage[], limits: ValidationConfig, files?: AttachmentStore, owner?: string,
+  messages: ChatMessage[], limits: ValidationConfig, files?: AttachmentStore, owner?: string, toolHeader?: string,
 ): Promise<string | undefined> {
   const turns = messages.filter(m => m.role !== 'system' && m.role !== 'developer');
-  if (!messages.some(m => Array.isArray(m.content) && m.content.some(p => kinds.has(p?.type)))) return;
+  if (!toolHeader && !messages.some(m => Array.isArray(m.content) && m.content.some(p => kinds.has(p?.type)))) return;
   if (messages.some(m => m.role !== 'user' && Array.isArray(m.content) && m.content.some(p => kinds.has(p?.type)))) {
     throw new AttachmentError('Attachments require a user message.');
   }
   const deadline = Date.now() + 15_000;
-  const content: Part[] = [];
-  let count = 0, size = 0, total = 0;
+  const content: Part[] = toolHeader ? [{ type: 'text', text: toolHeader }] : [];
+  let count = 0, size = 0, total = toolHeader?.length ?? 0;
   for (const [index, turn] of turns.entries()) {
     let length = 0;
     const text = (value: string) => {
@@ -122,7 +122,7 @@ export async function claudeInput(
       }
       if (value.trim()) content.push({ type: 'text', text: sanitizeDelimiters(value.replace(/\0/g, '')) });
     };
-    if (turns.length > 1) {
+    if (toolHeader || turns.length > 1) {
       const role = turn.role === 'assistant' ? 'assistant' : 'user';
       content.push({ type: 'text', text: (index ? '\n\n' : '') + '<|' + role + '|> ' });
     }

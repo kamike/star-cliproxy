@@ -1,3 +1,4 @@
+import { validateEnvelope } from './tool-bridge-provider.js';
 import type { ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { ExecuteOptions, ExecuteResult, ProviderEvent } from '@star-cliproxy/shared';
@@ -16,6 +17,7 @@ const failures = {
   cli_error: [502, 'api_error'],
   exit_failure: [502, 'api_error'],
   interrupted: [502, 'api_error'],
+  invalid_client_tool: [502, 'api_error'],
   invalid_output: [502, 'api_error'],
   missing_structured_output: [502, 'api_error'],
   empty_response: [502, 'api_error'],
@@ -25,8 +27,8 @@ const failures = {
 } as const;
 
 export class ClaudeFailure extends Error {
-  constructor(readonly category: keyof typeof failures, readonly exitCode?: number) {
-    super(`Claude CLI: ${category}${exitCode == null ? '' : ' (exit ' + exitCode + ')'}`);
+  constructor(readonly category: keyof typeof failures, readonly exitCode?: number, detail?: string) {
+    super(`Claude CLI: ${category}${exitCode == null ? '' : ' (exit ' + exitCode + ')'}${detail ? ' · ' + detail : ''}`);
   }
   get status() { return failures[this.category][0]; }
   get type() { return failures[this.category][1]; }
@@ -109,6 +111,7 @@ export async function* runClaude(
     let hasText = false;
     let matchedModel = false;
     let tools = 0;
+    let proposedCall = false;
     let output = '';
     const accept = (event: ProviderEvent) => {
       if (event.type === 'text_delta' && event.text.trim()) hasText = true;
@@ -130,6 +133,19 @@ export async function* runClaude(
           if (verifyModel) {
             if (message?.model !== options.model) throw new ClaudeFailure('invalid_output');
             matchedModel = true;
+          }
+          // StructuredOutput is an internal CLI tool. Publish only the validated terminal turn.
+          if (options.claudeMessages?.bridge) {
+            if (Array.isArray(message?.content)) {
+              for (const block of message.content) {
+                if (block?.type !== 'tool_use') continue;
+                if (block.name !== 'StructuredOutput') {
+                  throw new ClaudeFailure('invalid_client_tool', undefined, '隔离模式拒绝 CLI 原生工具 ' + String(block.name).slice(0, 128));
+                }
+                if (block.input?.response_type === 'tool_calls') proposedCall = true;
+              }
+            }
+            continue;
           }
           for (const event of blocks(message?.content)) {
             accept(event);
@@ -156,7 +172,28 @@ export async function* runClaude(
     if (wantsSchemaEnforcement(options.chatResponseFormat) && structured == null) {
       throw new ClaudeFailure('missing_structured_output', code);
     }
-    if (!hasText) {
+    if (options.claudeMessages?.bridge) {
+      try {
+        const envelope = typeof structured === 'string' ? JSON.parse(structured) : structured;
+        const calls = validateEnvelope(envelope as Parameters<typeof validateEnvelope>[0], options) ?? [];
+        const text = (envelope as { content: string }).content;
+        if (proposedCall && !calls.length) {
+          throw new Error('CLI 先请求了客户端工具，随后在收到 tool_result 前返回了最终答案，本轮没有执行任何客户端工具');
+        }
+        if (!calls.length && !text.trim()) throw new Error('content 和 tool_calls 均为空');
+        if (text) {
+          hasText = true;
+          yield { type: 'text_delta', text };
+        }
+        for (const call of calls) {
+          yield { type: 'tool_use', index: tools++, toolCallId: call.id,
+            toolName: call.function.name, input: call.function.arguments };
+        }
+      } catch (err) {
+        throw new ClaudeFailure('invalid_client_tool', code, '客户端工具校验失败，' +
+          (err instanceof Error ? err.message.slice(0, 500) : '无效的 structured_output'));
+      }
+    } else if (!hasText) {
       const text = typeof result.result === 'string' ? result.result : '';
       const value = structured != null && (wantsSchemaEnforcement(options.chatResponseFormat) || !text.trim())
         ? JSON.stringify(structured) : text;
@@ -170,7 +207,7 @@ export async function* runClaude(
         yield event;
       }
     }
-    const reason = String(result.stop_reason ?? '');
+    const reason = options.claudeMessages?.bridge ? (tools ? 'tool_use' : 'end_turn') : String(result.stop_reason ?? '');
     if ((!hasText && !tools && !noText.has(reason)) || (reason === 'tool_use' && !tools)) {
       throw new ClaudeFailure('empty_response', code);
     }

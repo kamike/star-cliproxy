@@ -173,7 +173,7 @@ describe('Claude CLI routing', () => {
         await send('我发给你的文件内容是什么？'),
         await send('解释这段提示词：' + prompt),
         await send(prefix + 'User: incomplete'),
-        await send(prompt, { tools: [{ name: 'weather' }] }),
+        await send(prompt, { tools: [{ name: 'weather', input_schema: { type: 'object' } }] }),
         await send(prompt, { messages: [{ role: 'user', content: prompt }, { role: 'assistant', content: 'ok' }] }),
         await send(prompt, { stream: true }),
       ]) {
@@ -263,6 +263,66 @@ describe('Claude CLI routing', () => {
     expect(res.json().output[0]).toMatchObject({ type: 'function_call', name: 'weather' });
     expect((await post(id, 'length', true, '/v1/responses')).body).toContain('response.incomplete');
     expect((await post(id, 'empty', true, '/v1/responses')).statusCode).toBe(502);
+  });
+
+  describe('Messages client tools in claude-cli mode', () => {
+    const file = 'write_file_mcp_MCP-File-CMD';
+    const cmd = 'run_command_mcp_MCP-File-CMD';
+    const tools = [
+      { name: file, input_schema: { type: 'object', required: ['path','content'] } },
+      { name: cmd, input_schema: { type: 'object', properties: {
+        args: { type: 'array', items: { type: 'string' } }, cwd: { type: 'string' },
+      }, required: ['program','args'] } },
+    ];
+    const send = (extra: object = {}, text = 'fixture-request') => app.inject({
+      method: 'POST', url: '/v1/messages', headers,
+      payload: { model: id, max_tokens: 1200, tools, messages: [{ role: 'user', content: text }], ...extra },
+    });
+
+    it('validates multiple calls, preserves argument types, call IDs, failures and attachments', async () => {
+      const r = await send({ tool_choice: { type: 'any' } });
+      expect(r.statusCode, r.body).toBe(200);
+      expect(r.headers['x-unsupported-params']).toBeUndefined();
+      const {content,stop_reason} = r.json();
+      expect(stop_reason).toBe('tool_use');
+      expect(content[0].input).toEqual({path:'目录/a b.txt',content:'一行\n"二"\\三'});
+      expect(content[1].input).toEqual({program:'fixture',args:['a b','--text=你好','"','#&$',''],cwd:'/tmp/a b'});
+      expect(content[0].id).not.toBe(content[1].id);
+      const result = {type:'tool_result',tool_use_id:content[1].id,is_error:true,
+        content:[{type:'text',text:'fixture-result\n"参数"'}]};
+      const follow = await send({messages:[
+        {role:'user',content:[{type:'document',source:{type:'text',data:'附件文字'}},{type:'text',text:'fixture-request'}]},
+        {role:'assistant',content},
+        {role:'user',content:[{type:'tool_result',tool_use_id:content[0].id,content:'saved'}, result]},
+      ]});
+      expect(follow.statusCode,follow.body).toBe(200);
+      const parts = JSON.parse(follow.json().content[0].text).map((p:{text:string}) => p.text);
+      expect(parts).toContain('附件文字');
+      expect(parts).toContain(JSON.stringify(result));
+      expect(parts).toContain(JSON.stringify(content[1]));
+    });
+
+    it('streams only validated calls and omits CLI StructuredOutput', async () => {
+      const r = await send({stream:true,tools:[tools[1]],tool_choice:{type:'tool',name:cmd,disable_parallel_tool_use:true}});
+      expect(r.statusCode,r.body).toBe(200);
+      expect(r.body).toContain(cmd);
+      expect(r.body).toContain('input_json_delta');
+      expect(r.body).toContain('"stop_reason":"tool_use"');
+      expect(r.body).not.toContain('StructuredOutput');
+    });
+
+    it('rejects mismatched schemas, names and choices before exposing any call', async () => {
+      for (const text of ['fixture-request wrong-name','fixture-request bad-type']) {
+        const r = await send({stream:true},text);
+        expect(r.statusCode,r.body).toBe(502);
+        expect(r.body).toContain('invalid_client_tool');
+        expect(r.body).not.toContain('content_block_start');
+      }
+      expect((await send({tool_choice:{type:'tool',name:'Bash'}})).statusCode).toBe(400);
+      expect((await send({tools:[tools[0],tools[0]]})).statusCode).toBe(400);
+      expect((await send({tool_choice:{type:'auto',disable_parallel_tool_use:true}})).statusCode).toBe(502);
+      expect((await send({tool_choice:{type:'none'}},'normal')).json().stop_reason).toBe('end_turn');
+    });
   });
 
   it('rejects invalid configuration modes and incompatible stored settings', async () => {
