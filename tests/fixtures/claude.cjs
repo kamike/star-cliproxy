@@ -11,6 +11,19 @@ if (args.includes('--input-format') && args.includes('stream-json')) {
   const lines = require('node:readline').createInterface({input: process.stdin});
   lines.on('line', line => {
     const msg = JSON.parse(line);
+    if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
+      if (!args.includes('--no-session-persistence') || !args.includes('--safe-mode')
+          || !args.includes('--strict-mcp-config') || args[args.indexOf('--tools') + 1] !== ''
+          || args[args.indexOf('--output-format') + 1] !== 'stream-json') process.exit(2);
+      fs.appendFileSync('usage-calls.jsonl', JSON.stringify(msg.request) + '\n');
+      const payload = JSON.parse(fs.readFileSync('usage.json', 'utf8'));
+      if (msg.request.skip_behaviors) payload.behaviors = null;
+      console.log(JSON.stringify({type: 'system', private: 'do-not-forward'}));
+      console.log(JSON.stringify({type: 'control_response', response: {
+        request_id: msg.request_id, subtype: 'success', response: payload,
+      }}));
+      return;
+    }
     if (msg.type === 'user') {
       if (msg.message.role !== 'user' || !args.includes('--verbose')
           || args[args.indexOf('--output-format') + 1] !== 'stream-json'

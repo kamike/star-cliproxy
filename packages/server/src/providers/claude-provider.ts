@@ -1,5 +1,6 @@
 import { clientProtocol } from '../services/claude-client-tools.js';
 import { discoverClaudeModels } from './claude-models.js';
+import { parseClaudeUsage } from './claude-usage.js';
 import { collectClaude, runClaude } from './claude-cli.js';
 import type { ChatResponseFormat, ClaudeChannelOptions, ExecuteOptions, ExecuteResult, ProviderEvent, ProviderConfigYaml, HealthStatus } from '@star-cliproxy/shared';
 import { BaseProvider } from './base-provider.js';
@@ -62,6 +63,21 @@ export class ClaudeProvider extends BaseProvider {
 
   discoverModels() {
     return discoverClaudeModels(this.config.cli_path, this.workingDir, this.getCleanEnv());
+  }
+
+  async getUsage(skipBehaviors: boolean) {
+    // get_usage is Claude Code's structured /usage command. Never send a user turn.
+    const input = JSON.stringify({
+      type: 'control_request', request_id: 'usage',
+      request: { subtype: 'get_usage', skip_behaviors: skipBehaviors },
+    });
+    const { stdout, exitCode } = await this.runProcess([
+      '-p', '--safe-mode', '--verbose', '--input-format', 'stream-json',
+      '--output-format', 'stream-json', '--tools', '', '--strict-mcp-config',
+      '--no-session-persistence',
+    ], undefined, Math.min(this.config.timeout_ms, 30_000), input + '\n');
+    if (exitCode !== 0) throw new Error('Claude Code usage query failed');
+    return parseClaudeUsage(stdout);
   }
 
   async probeModel(model: string, timeoutMs: number): Promise<void> {

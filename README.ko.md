@@ -2,6 +2,8 @@
 
 # star-cliproxy
 
+[API 목록 및 기능 안내 (중국어)](./docs/api-reference.zh-CN.md) · [Claude 구독 한도 및 초기화 시간](./docs/api-reference.zh-CN.md#订阅额度与刷新时间) · [로컬 요청 기록](./docs/api-reference.zh-CN.md#本地使用记录与监控)
+
 > [!IMPORTANT]
 > **이 포크에서 추가한 Claude 채팅 첨부 파일 지원** · [원본 프로젝트](https://github.com/starhunt/star-cliproxy)
 >

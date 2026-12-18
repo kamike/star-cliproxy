@@ -22,6 +22,7 @@ import { registerAudioSpeechRoute } from './routes/v1/audio-speech.js';
 import { registerModelMappingsRoutes } from './routes/admin/model-mappings.js';
 import { registerApiKeysRoutes } from './routes/admin/api-keys.js';
 import { registerStatsRoutes } from './routes/admin/stats.js';
+import { registerClaudeUsageRoutes } from './routes/admin/claude-usage.js';
 import { registerProvidersRoutes, sanitizeRuntimeProviderConfig } from './routes/admin/providers.js';
 import { registerChannelBridgeRoutes, maybeAutoStartBridge } from './routes/admin/channel-bridge.js';
 import { registerTestModelRoute } from './routes/admin/test-model.js';
@@ -203,20 +204,15 @@ export async function createApp(config: AppConfig, projectRoot?: string) {
     });
   });
 
-  // OpenAI-compatible 라우트 (인증 필요)
-  if (config.auth.enabled) {
-    app.addHook('onRequest', async (request, reply) => {
-      // /health와 /admin은 제외
-      if (request.url === '/health' || request.url.startsWith('/admin')) return;
-      await authMiddleware(request, reply);
-    });
-  }
-
-  // Admin 라우트 (별도 인증)
+  // /usage includes account-wide limits and local activity, even when API key auth is off.
   app.addHook('onRequest', async (request, reply) => {
-    if (!request.url.startsWith('/admin')) return;
-    await adminAuthMiddleware(request, reply, config.auth.adminToken);
+    if (request.routeOptions.url?.startsWith('/admin') || request.routeOptions.url === '/usage') {
+      return adminAuthMiddleware(request, reply, config.auth.adminToken);
+    }
+    if (config.auth.enabled && request.url !== '/health') return authMiddleware(request, reply);
   });
+
+  registerClaudeUsageRoutes(app, registry);
 
   // /v1/responses: OpenAI Responses API 호환
   // Obsidian Copilot 등 일부 클라이언트가 이 엔드포인트를 사용

@@ -1,5 +1,7 @@
 # 单 Claude Code CLI 模型透传
 
+[接口与功能速查](./api-reference.zh-CN.md) · [订阅额度与刷新时间](#查询-claude-code-订阅额度) · [本地请求历史与统计](./api-reference.zh-CN.md#本地使用记录与监控)
+
 ## 启用与关闭
 
 在独立的配置文件中使用以下最小示例。先在服务进程的环境中提供强随机 `ADMIN_TOKEN` 和以 `sk-proxy-` 开头的 `PROXY_API_KEY`。后者仅用于此代理的客户端鉴权。运行用户应已能在相同工作目录和环境下使用预期的 Claude Code CLI。不要向代理分发 OAuth 凭据。
@@ -26,6 +28,30 @@ providers:
 - `routing_mode` 默认 `mapped`。显式 `claude-cli` 时，未配置的其他内置 provider 不启用。启动会拒绝未知模式、停用鉴权、关闭 Claude、启用其他 provider、Claude 非 CLI 模式、非空 `extra_args`、插件和启用的工具桥或托管桥。避免从示例配置直接继承其他 provider 与权限参数。
 - 仍加载状态库的请求速率、校验、Claude 并发和超时等运行时配置。已存 `provider_config:claude` 禁用 Claude、选择其他模式或启用托管桥会阻止启动。旧 HTTP 和通用 CLI 记录不注册，映射不补种、不迁移、不参与请求。此模式不提供运行时切换 provider、导入导出、调试捕获及后台试聊等入口。关闭时恢复原配置或改为 `routing_mode: mapped`，重启。恢复多厂商时也请恢复原有的 provider 启停设置。
 - 仍使用 `x-api-key` 或 `Authorization: Bearer`。现有代理 Key 表含启用、过期与 RPM/RPD 限制，没有逐 Key 模型白名单列。分组、账号和模型授权仍需由 Sub2API 管理。代理维持队列、请求体、消息和响应长度限制，透传模式不使用聊天缓存。CLI 继承现有运行用户的环境，代理认证变量在启动和子进程创建时清除。需独立核对运行用户、CLI 设置和上游来源，代理无法保证 CLI 服务端内部的模型选择。
+
+## 查询 Claude Code 订阅额度
+
+`GET /usage` 和 `GET /admin/usage` 调用当前 Claude provider 的 CLI，通过 `get_usage` 控制请求获取结构化的 `/usage` 数据。无需发送模型消息。结果包含整个账号的额度和运行用户的本机使用分析，因此两个地址都要求 `x-admin-token` 或 `Authorization: Bearer <ADMIN_TOKEN>`，普通代理 Key 无权访问。
+
+```bash
+# 完整数据
+curl -fsS -H "x-admin-token: $ADMIN_TOKEN" http://127.0.0.1:8300/usage
+
+# 只检查额度时可跳过本机对话历史扫描
+curl -fsS -H "x-admin-token: $ADMIN_TOKEN" \
+  'http://127.0.0.1:8300/usage?skip_behaviors=true' |
+  jq '{subscription_type, rate_limits_available, refreshed_at,
+       five_hour: .rate_limits.five_hour, seven_day: .rate_limits.seven_day}'
+```
+
+| 字段 | 含义 |
+|---|---|
+| `rate_limits.five_hour`、`rate_limits.seven_day` | 5 小时和每周窗口。各窗口的 `utilization` 是已用百分比，`utilization_precise` 是可选的精细显示值，`resets_at` 是上游返回的 ISO 8601 重置时间。 |
+| `rate_limits` 的其他字段 | 完整保留上游提供的模型专属窗口、额外用量等信息。未知数值和时间保持为空。 |
+| `refreshed_at` | 代理本次成功读取 CLI 的 UTC 时间。每次重新请求都会查询 CLI，参数相同的并发请求共享一次查询。上游没有提供下一次刷新时间时，代理不会推算。 |
+| `session`、`behaviors` | 前者只统计本次查询启动的 CLI 会话。后者由 CLI 汇总本机使用情况，指定 `skip_behaviors=true` 时为空。代理自身请求历史见 `/admin/logs`。 |
+
+若 HTTP 200 且 `rate_limits_available=false`、`rate_limits=null`，表示当前 CLI 身份未提供订阅额度，不代表已用 0% 或额度耗尽。用运行服务的系统用户在相同环境执行 `claude auth status`，核对登录方式和订阅信息。API Key、第三方服务或缺少账号资料读取权限的登录方式可能无法查询。需要订阅额度时，使用有相应权限的 Claude 订阅账号在 CLI 中登录。HTTP 502 表示 CLI 执行失败、超时或未返回支持的结构，HTTP 503 表示 Claude provider 不可用。
 
 ## 请求与实时模型目录
 
@@ -70,7 +96,7 @@ npm ci --no-audit --no-fund
 npm run typecheck
 npm run build
 npm test -- --exclude '**/codex-cli-resume.integration.test.ts'
-npm test -- tests/claude-cli.test.ts tests/claude-catalog.test.ts
+npm test -- tests/claude-cli.test.ts tests/claude-catalog.test.ts tests/claude-usage.test.ts
 ```
 
-Dockerfile 的 `server` 目标使用 `tsx` 启动 `packages/server/src/index.ts`，共享包先编译。镜像本身不提供已登录的 Claude Code。`tests/fixtures/claude.cjs` 仅供无真实凭据的隔离测试，工作目录需可写，仅记录模型 argv。
+Dockerfile 的 `server` 目标使用 `tsx` 启动 `packages/server/src/index.ts`，共享包先编译。镜像本身不提供已登录的 Claude Code。`tests/fixtures/claude.cjs` 仅供无真实凭据的隔离测试，工作目录需可写。模型和额度测试会在临时目录记录模型参数或额度查询选项。

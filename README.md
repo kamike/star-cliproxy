@@ -2,6 +2,8 @@
 
 # star-cliproxy
 
+[中文接口与功能速查](./docs/api-reference.zh-CN.md) · [Claude 订阅额度与重置时间](./docs/api-reference.zh-CN.md#订阅额度与刷新时间) · [本地请求记录](./docs/api-reference.zh-CN.md#本地使用记录与监控)
+
 > [!IMPORTANT]
 > **本 Fork 新增 Claude 聊天附件支持** · 基于 [starhunt/star-cliproxy](https://github.com/starhunt/star-cliproxy) 独立维护。
 > 可在同一条消息里发送多张截图、PDF 和 UTF-8 文本，也可以先上传文件，再用 `file_id` 追问。
@@ -98,6 +100,14 @@ Antigravity and Grok accept `low`, `medium`, or `high`, so `xhigh` and `max` req
 On the first startup after upgrading, built-in legacy mappings are migrated automatically and up to two curated Kimi aliases are added without overwriting user-created mappings. Kimi `actual_model` values are CLI aliases such as `kimi-code/k3`, not raw API model IDs. Kimi does not report token usage in `stream-json`, so the proxy marks usage using a UTF-8-size estimate. Prompt mode also runs Kimi autonomously; configure an isolated `working_dir` for untrusted requests.
 
 ## Usage
+
+See the [HTTP API reference (中文)](./docs/api-reference.zh-CN.md) for all routes, authentication, and mode requirements. In `claude-cli` mode, use a full model ID from `GET /v1/models`. The alias examples below use `mapped` mode.
+
+Administrators can query Claude Code's five-hour and weekly subscription limits with `GET /usage` or `GET /admin/usage`. Use `GET /admin/logs` for local request history. If the CLI reports `rate_limits_available: false`, the current login has no quota data to display.
+
+```bash
+curl -fsS 'http://127.0.0.1:8300/usage?skip_behaviors=true' -H "x-admin-token: $ADMIN_TOKEN"
+```
 
 OpenAI SDKs (Python/TS), curl, and native Claude Code all work — just set the base URL and an `sk-proxy-` key.
 

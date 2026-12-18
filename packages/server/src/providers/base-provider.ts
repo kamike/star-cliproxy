@@ -232,6 +232,11 @@ export abstract class BaseProvider {
       const child = this.spawnProcess(args);
       // stdin에 프롬프트 데이터 전달 후 닫기
       if (stdinData) {
+        // A CLI rejecting an option can close stdin before the write completes.
+        child.stdin?.once?.('error', () => {
+          gracefulKill(child);
+          reject(new Error(`${this.name} CLI input failed`));
+        });
         child.stdin?.write(stdinData);
       }
       child.stdin?.end();
