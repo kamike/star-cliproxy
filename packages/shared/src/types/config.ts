@@ -4,6 +4,7 @@
 import type { EndpointType, ReasoningEffort } from './provider.js';
 
 export interface ServerConfig {
+  socketPath?: string;
   port: number;
   host: string;
   cors: {

@@ -20,6 +20,7 @@ const positiveInt = z.int().positive();
 const positiveNumber = z.number().positive();
 
 const serverSchema = z.object({
+  socket_path: z.string().regex(/^\/[^\0\r\n]+$/).refine(path => Buffer.byteLength(path) <= 103).optional(),
   port: opt(port),
   host: opt(z.string()),
   cors: opt(

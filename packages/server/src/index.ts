@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { config as dotenvConfig } from 'dotenv';
 import { loadConfig } from './config/loader.js';
 import { createApp } from './app.js';
+import { listen } from './listen.js';
 import { closeDatabase } from './db/client.js';
 import { killAllChildProcesses } from './providers/base-provider.js';
 import { scrubProxySecretsFromProcessEnv } from './utils/child-env.js';
@@ -24,20 +25,8 @@ async function main() {
   const app = await createApp(config, dirname(configPath));
 
   try {
-    await app.listen({
-      port: config.server.port,
-      host: config.server.host,
-    });
-
-    console.log(`
-╔══════════════════════════════════════════════╗
-║         star-cliproxy Server Started         ║
-╠══════════════════════════════════════════════╣
-║  API:        http://${config.server.host}:${config.server.port}       ║
-║  Health:     http://${config.server.host}:${config.server.port}/health║
-║  Admin API:  http://${config.server.host}:${config.server.port}/admin ║
-╚══════════════════════════════════════════════╝
-    `);
+    const address = await listen(app, config.server);
+    console.log(`star-cliproxy Server Started: ${address}`);
   } catch (err) {
     app.log.error(err);
     process.exit(1);

@@ -252,6 +252,7 @@ export function loadConfig(configPath?: string): AppConfig {
     librechatTextPrompt: parsed.data.librechat_text_prompt?.trim() ??
       '本轮仅收到聊天文本。若用户要求分析尚未提供的原文件，请提示通过 LibreChat 附件上传。不得猜测文件内容或尝试访问本机路径。',
     server: {
+      socketPath: server?.socket_path,
       port: server?.port ?? DEFAULT_SERVER_PORT,
       host: server?.host ?? DEFAULT_HOST,
       cors: {
